@@ -56,7 +56,28 @@ export async function startNovelReviewRun({
 
   const target = resolveReviewChapterTarget(fileContent, selectedFile)
   const runId = `${Date.now()}-${Math.random()}`
-  useWikiStore.getState().setReviewRun({ runId, projectPath, filePath: selectedFile, running: true, results: [] })
+  // 解析当前实际使用的审稿模型名，让用户能看见
+  const { resolveNovelModel } = await import("@/lib/novel/model-resolver")
+  const { hasUsableLlm } = await import("@/lib/has-usable-llm")
+  const state = useWikiStore.getState()
+  const llmConfig = resolveNovelModel(state.llmConfig, state.novelConfig, "review")
+  const modelName = hasUsableLlm(llmConfig)
+    ? (llmConfig.model || llmConfig.provider || "未知模型")
+    : "未配置模型"
+  useWikiStore.getState().setReviewRun({
+    runId,
+    projectPath,
+    filePath: selectedFile,
+    running: true,
+    results: [],
+    modelName,
+    currentStageIndex: -1,
+    currentStageTitle: "",
+    startedAtMs: Date.now(),
+  })
+  // 创建本次审稿的 AbortController，挂到 store 供 UI 点"停止审稿"时可调 abort()
+  const controller = new AbortController()
+  useWikiStore.getState().setReviewAbortController(controller)
   await yieldToBrowserFrame()
   const thinkingPublisher = createReviewThinkingPublisher({
     publish: (thinking) => {
@@ -69,12 +90,19 @@ export async function startNovelReviewRun({
       onThinking: (thinking) => {
         thinkingPublisher.publish(thinking)
       },
-    })
+      onStageChange: (stageIndex, stageTitle) => {
+        useWikiStore.getState().finishReviewRun(runId, {
+          running: true,
+          currentStageIndex: stageIndex,
+          currentStageTitle: stageTitle,
+        })
+      },
+    }, controller.signal)
     thinkingPublisher.flush()
     useWikiStore.getState().finishReviewRun(runId, { running: true, results, error: undefined })
     await saveGenerationHistoryEntry(projectPath, {
       kind: "review",
-      title: target.chapterNumber ? t("novel.review.historyEntryTitle", { chapter: target.chapterNumber }) : t("novel.review.historyEntryTitleNoChapter"),
+      title: target.chapterNumber ? t("novel.review.aiHistoryEntryTitle", { chapter: target.chapterNumber }) : t("novel.review.aiHistoryEntryTitleNoChapter"),
       chapterNumber: target.chapterNumber,
       sourcePath: selectedFile,
       results,
@@ -92,12 +120,28 @@ export async function startNovelReviewRun({
   } catch (error) {
     console.error("审查失败:", error)
     thinkingPublisher.flush()
-    useWikiStore.getState().finishReviewRun(runId, { running: false, error: t("novel.review.runFailed") })
+    // 用户主动停止时，保留已完成的中间结果，不向用户显示"运行失败"
+    const isUserStop = controller.signal.aborted
+      || (error instanceof Error && error.message === "已停止生成")
+    if (isUserStop) {
+      useWikiStore.getState().finishReviewRun(runId, {
+        running: true,
+        error: t("novel.review.stopped"),
+      })
+    } else {
+      useWikiStore.getState().finishReviewRun(runId, { running: true, error: t("novel.review.runFailed") })
+    }
   } finally {
     thinkingPublisher.flush()
+    // 释放 controller 引用（避免下一次启动时被旧的引用占坑）
+    if (useWikiStore.getState().reviewAbortController === controller) {
+      useWikiStore.getState().setReviewAbortController(null)
+    }
     const current = useWikiStore.getState().reviewRun
-    if (current?.runId === runId) {
+    if (current?.runId === runId && !controller.signal.aborted) {
       useWikiStore.getState().finishReviewRun(runId, { running: false, results: current.results })
+    } else if (current?.runId === runId && controller.signal.aborted) {
+      useWikiStore.getState().finishReviewRun(runId, { running: false })
     }
   }
 }

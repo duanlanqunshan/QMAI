@@ -4,9 +4,13 @@ vi.mock("@/commands/fs", () => ({
   readFile: vi.fn(),
 }))
 
-vi.mock("@/lib/search", () => ({
-  searchWiki: vi.fn(),
-}))
+vi.mock("@/lib/search", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/search")>("@/lib/search")
+  return {
+    ...actual,
+    searchWiki: vi.fn(),
+  }
+})
 
 import { readFile } from "@/commands/fs"
 import { searchWiki } from "@/lib/search"
@@ -61,11 +65,18 @@ describe("context data sources helpers", () => {
   })
 
   it("prefers related settings matching selected frontmatter tags and status", async () => {
-    mockedSearchWiki.mockResolvedValue([
-      { path: "/Novel/wiki/settings/jianghu.md", title: "江湖规则", snippet: "", titleMatch: false, score: 1, images: [] },
-      { path: "/Novel/wiki/settings/palace-power.md", title: "宫廷权谋", snippet: "", titleMatch: true, score: 10, images: [] },
-      { path: "/Novel/wiki/settings/night-talk.md", title: "夜谈密议", snippet: "", titleMatch: true, score: 9, images: [] },
-    ])
+    mockedSearchWiki.mockImplementation(async (_projectPath, query) => {
+      if (query.includes("outline") && !query.includes("setting")) {
+        return [
+          { path: "/Novel/wiki/outlines/chapter-012-outline.md", title: "第12章纲", snippet: "", titleMatch: false, score: 1, images: [] }
+        ]
+      }
+      return [
+        { path: "/Novel/wiki/settings/jianghu.md", title: "江湖规则", snippet: "", titleMatch: false, score: 1, images: [] },
+        { path: "/Novel/wiki/settings/palace-power.md", title: "宫廷权谋", snippet: "", titleMatch: true, score: 10, images: [] },
+        { path: "/Novel/wiki/settings/night-talk.md", title: "夜谈密议", snippet: "", titleMatch: true, score: 9, images: [] },
+      ]
+    })
 
     mockedReadFile.mockImplementation(async (path) => {
       if (String(path).endsWith("palace-power.md")) {
@@ -73,6 +84,9 @@ describe("context data sources helpers", () => {
       }
       if (String(path).endsWith("night-talk.md")) {
         return "---\ntype: setting\ntags: [宫廷, 夜谈]\nstatus: active\n---\n\n夜谈密议设定"
+      }
+      if (String(path).endsWith("chapter-012-outline.md")) {
+        return "---\ntype: outline\nchapter_number: 12\n---\n写第12章，发生宫廷权谋争斗"
       }
       return "---\ntype: setting\ntags: [江湖]\nstatus: archived\n---\n\n江湖旧设定"
     })

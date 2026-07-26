@@ -40,7 +40,6 @@ export interface ImportedChapterMemoryResult {
 type IngestChapterDependency = (
   projectPath: string,
   chapterPath: string,
-  reviewModel?: string,
 ) => Promise<{ snapshot: unknown | null; failReason?: string }>
 
 function yamlEscape(value: string): string {
@@ -321,14 +320,12 @@ export async function runImportedChapterMemoryExtraction({
   projectPath,
   chapterPaths,
   signal,
-  reviewModel,
   ingestChapter,
   onProgress,
 }: {
   projectPath: string
   chapterPaths: readonly string[]
   signal?: AbortSignal
-  reviewModel?: string
   ingestChapter: IngestChapterDependency
   onProgress?: (progress: ImportedChapterMemoryProgress) => void
 }): Promise<ImportedChapterMemoryResult> {
@@ -342,7 +339,7 @@ export async function runImportedChapterMemoryExtraction({
     }
     onProgress?.({ completed, total: chapterPaths.length, currentPath: chapterPath })
     try {
-      const result = await ingestChapter(projectPath, chapterPath, reviewModel)
+      const result = await ingestChapter(projectPath, chapterPath)
       if (result.snapshot) {
         completed += 1
       } else {

@@ -180,7 +180,19 @@
     "startReview": "Start review",
     "reviewingAction": "Reviewing...",
     "noResults": "No review results for this dimension",
-    "stats": "Blocking:{{blocking}} High:{{high}} Medium:{{medium}} Low:{{low}}"
+    "stats": "Blocking:{{blocking}} High:{{high}} Medium:{{medium}} Low:{{low}}",
+    "dimensionThinkingTitle": "Dimensional Staged Review",
+    "aiReviewThinkingTitle": "Staged Deep Review",
+    "reviewingDimension": "Reviewing this dimension",
+    "reviewDimensionAgain": "Re-review this dimension",
+    "modelNotConfigured": "Review model not configured. Please set up LLM in Settings.",
+    "chapterNotSelected": "Please select a chapter to review on the left panel.",
+    "aiReviewTooltip": "AI staged review (4 stages, uses high reasoning)",
+    "aiReviewBadge": "{{count}} issue(s)",
+    "stopReview": "Stop Review",
+    "chapterMismatchHint": "Review results belong to \"{{name}}\". Review continues in background.",
+    "chapterMismatchShort": "Reviewing background chapter",
+    "backToReviewChapter": "Back to Chapter"
   },
   "nav": {
     "wiki": "Knowledge Base",
@@ -1306,7 +1318,21 @@
       "resultsTitle": "Review Results",
       "historyEntryTitle": "Chapter {{chapter}} review",
       "historyEntryTitleNoChapter": "AI Review",
+      "aiHistoryEntryTitle": "Chapter {{chapter}} AI Review",
+      "aiHistoryEntryTitleNoChapter": "AI Review",
+      "sixDimensionHistoryEntryTitle": "Chapter {{chapter}} Six-Dimension Review",
+      "sixDimensionHistoryEntryTitleNoChapter": "Six-Dimension Review",
+      "sixDimensionLabel": "6D",
+      "aiReviewLabel": "AI Review",
+      "resultsTitleWithChapter": "Chapter {{chapter}} {{kindLabel}} Results",
+      "resultsTitleWithChapterNoKind": "Chapter {{chapter}} Review Results",
       "runFailed": "Review failed. Please try again.",
+      "completed": "Review Completed",
+      "completedSummary": "Completed · {{errors}} Errors · {{warnings}} Warnings · {{infos}} Infos",
+      "completedSummaryAllClear": "Completed · No issues found",
+      "inProgress": "Review in progress...",
+      "stopped": "Review stopped",
+      "stoppedSummary": "Stopped · {{doneStages}}/4 stages done",
       "notifications": {
         "savedToWiki": "Saved to Wiki",
         "savedToChapterLibrary": "Saved to chapter library",
@@ -1345,7 +1371,8 @@
         "missingPage": "Missing Chapter",
         "confirm": "Needs Confirmation",
         "suggestion": "Suggestion"
-      }
+      },
+      "stopped": "Review stopped (completed results preserved)"
     },
     "graph": {
       "title": "Novel Graph",

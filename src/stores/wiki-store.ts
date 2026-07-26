@@ -4,6 +4,7 @@ import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
 import type { LintResult } from "@/lib/lint"
 import type { NovelReviewResult } from "@/lib/novel/review-adapter"
 import type { DimensionReviewResult, SixReviewDimensionKey } from "@/lib/novel/dimension-review-adapter"
+import type { MaterialAnalysisResult } from "@/lib/novel/material-analyze"
 import type { TrashItem } from "@/lib/trash"
 
 const GRAPH_LABEL_MODE_KEY = "lk-graph-label-display-mode"
@@ -12,6 +13,16 @@ const GRAPH_EDGE_STRENGTH_KEY = "lk-graph-edge-strength"
 const GRAPH_EDGE_STYLE_KEY = "lk-graph-edge-style"
 const GRAPH_EDGE_LABELS_ALWAYS_KEY = "lk-graph-edge-labels-always"
 const CHAT_DOCK_POSITION_KEY = "qmai-chat-dock-position"
+const MATERIAL_IMPORT_STATE_KEY = "qmai-material-import-state"
+
+const emptyMaterialImportState = (): MaterialImportState => ({ sourcePaths: [], analysisResult: null })
+
+const buildMaterialImportStateKey = (projectPath: string | null | undefined): string => {
+  const normalizedPath = typeof projectPath === "string" ? projectPath.trim() : ""
+  return normalizedPath
+    ? `${MATERIAL_IMPORT_STATE_KEY}:${normalizedPath}`
+    : `${MATERIAL_IMPORT_STATE_KEY}:__default__`
+}
 
 export type ChatDockPosition = "bottom" | "right"
 export type SettingsCategoryId =
@@ -171,6 +182,30 @@ export interface RerankConfig {
   maxCandidates: number
 }
 
+export interface NovelTaskLlmConfig {
+  useDedicatedLlm: boolean
+  provider: LlmConfig["provider"]
+  apiKey: string
+  model: string
+  ollamaUrl: string
+  customEndpoint: string
+  azureApiVersion?: string
+  azureModelFamily?: AzureModelFamily
+  apiMode?: CustomApiMode
+}
+
+export const DEFAULT_NOVEL_TASK_LLM_CONFIG: NovelTaskLlmConfig = {
+  useDedicatedLlm: false,
+  provider: "custom",
+  apiKey: "",
+  model: "",
+  ollamaUrl: "http://127.0.0.1:11434",
+  customEndpoint: "",
+  azureApiVersion: "2024-10-21",
+  azureModelFamily: "auto",
+  apiMode: "chat_completions",
+}
+
 export const DEFAULT_RERANK_CONFIG: RerankConfig = {
   enabled: false,
   useMainLlm: true,
@@ -259,6 +294,12 @@ export interface NovelConfig {
   reviewModel: string
   summaryModel: string
   extractModel: string
+  materialImportModel: string
+  writingLlm: NovelTaskLlmConfig
+  reviewLlm: NovelTaskLlmConfig
+  summaryLlm: NovelTaskLlmConfig
+  extractLlm: NovelTaskLlmConfig
+  materialImportLlm: NovelTaskLlmConfig
 }
 
 export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
@@ -273,6 +314,12 @@ export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
   reviewModel: "",
   summaryModel: "",
   extractModel: "",
+  materialImportModel: "",
+  writingLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
+  reviewLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
+  summaryLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
+  extractLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
+  materialImportLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
 }
 
 export interface RevisionFeedbackWindowConfig {
@@ -394,6 +441,13 @@ export interface ReviewRunState extends AsyncTaskState {
   dimensionThinking?: Partial<Record<SixReviewDimensionKey, string>>
   activeDimension?: SixReviewDimensionKey
   dimensionProgress?: string
+  // 透明化字段：让 UI 能展示当前用哪个模型、跑到第几阶段
+  modelName?: string
+  // AI 审稿7阶段进度（4次runReviewStage = 4个批次）
+  currentStageIndex?: number
+  currentStageTitle?: string
+  // 审稿开始时间，用于显示已耗时
+  startedAtMs?: number
 }
 
 export interface PendingEditorHighlight {
@@ -404,6 +458,55 @@ export interface PendingEditorHighlight {
 
 type LintRunFinishState = Omit<Partial<LintRunState>, "runId" | "projectPath" | "filePath">
 type ReviewRunFinishState = Omit<Partial<ReviewRunState>, "runId" | "projectPath" | "filePath">
+
+export interface MaterialImportState {
+  sourcePaths: string[]
+  analysisResult: MaterialAnalysisResult | null
+}
+
+const readStoredMaterialImportState = (projectPath?: string | null): MaterialImportState => {
+  if (typeof localStorage === "undefined") return emptyMaterialImportState()
+  try {
+    const raw = localStorage.getItem(buildMaterialImportStateKey(projectPath))
+    if (!raw) return emptyMaterialImportState()
+    const parsed = JSON.parse(raw) as Partial<MaterialImportState>
+    return {
+      sourcePaths: Array.isArray(parsed.sourcePaths)
+        ? parsed.sourcePaths.filter((item): item is string => typeof item === "string")
+        : [],
+      analysisResult: normalizeStoredMaterialAnalysisResult(parsed.analysisResult),
+    }
+  } catch {
+    return emptyMaterialImportState()
+  }
+}
+
+const persistMaterialImportState = (projectPath: string | null | undefined, state: MaterialImportState): void => {
+  if (typeof localStorage === "undefined") return
+  localStorage.setItem(buildMaterialImportStateKey(projectPath), JSON.stringify(state))
+}
+
+const normalizeStoredMaterialAnalysisResult = (value: unknown): MaterialAnalysisResult | null => {
+  if (!value || typeof value !== "object") return null
+  const raw = value as { items?: unknown; errors?: unknown }
+  const items = Array.isArray(raw.items) ? raw.items : []
+  const rawErrors = Array.isArray(raw.errors) ? raw.errors : []
+  return {
+    items: items as MaterialAnalysisResult["items"],
+    errors: rawErrors.flatMap((error) => {
+      if (typeof error === "string") {
+        return [{ sourcePath: "", sourceName: "未知文件", message: error }]
+      }
+      if (!error || typeof error !== "object") return []
+      const record = error as Record<string, unknown>
+      return [{
+        sourcePath: typeof record.sourcePath === "string" ? record.sourcePath : "",
+        sourceName: typeof record.sourceName === "string" ? record.sourceName : "未知文件",
+        message: typeof record.message === "string" ? record.message : "未知错误",
+      }]
+    }),
+  }
+}
 
 interface WikiState {
   project: WikiProject | null
@@ -431,7 +534,7 @@ interface WikiState {
   chatExpanded: boolean
   chatDockPosition: ChatDockPosition
   searchPanelOpen: boolean
-  activeView: "wiki" | "sources" | "search" | "graph" | "lint" | "soul" | "dismantling" | "settings" | "trash" | "reviewCenter"
+  activeView: "wiki" | "sources" | "search" | "graph" | "lint" | "soul" | "dismantling" | "materialImport" | "settings" | "trash" | "reviewCenter"
   activeSettingsCategory: SettingsCategoryId | null
   selectedSoulId: string | null
   selectedSoulTab: "project" | "character"
@@ -475,8 +578,12 @@ interface WikiState {
   finalChapterSave: FinalChapterSaveState | null
   lintRun: LintRunState | null
   reviewRun: ReviewRunState | null
+  // 当前审稿运行对应的 AbortController，UI 点击"停止审稿"时调 .abort()
+  // 不能放进 reviewRun 状态里，避免 set() 时被浅拷贝丢失
+  reviewAbortController: AbortController | null
   theme: "light" | "dark" | "deep-blue"
   dataVersion: number
+  materialImportState: MaterialImportState
 
   setProject: (project: WikiProject | null) => void
   setFileTree: (tree: FileNode[]) => void
@@ -533,12 +640,15 @@ interface WikiState {
   finishLintRun: (runId: string, lintRun: LintRunFinishState) => void
   setReviewRun: (reviewRun: ReviewRunState | null) => void
   finishReviewRun: (runId: string, reviewRun: ReviewRunFinishState) => void
+  setReviewAbortController: (controller: AbortController | null) => void
+  stopReviewRun: () => void
   clearTransientTaskState: () => void
   setTheme: (theme: "light" | "dark" | "deep-blue") => void
   bumpDataVersion: () => void
+  setMaterialImportState: (state: MaterialImportState) => void
 }
 
-export const useWikiStore = create<WikiState>((set) => ({
+export const useWikiStore = create<WikiState>((set, get) => ({
   project: null,
   fileTree: [],
   selectedFile: null,
@@ -588,7 +698,10 @@ export const useWikiStore = create<WikiState>((set) => ({
 
   dataVersion: 0,
 
-  setProject: (project) => set({ project }),
+  setProject: (project) => set({
+    project,
+    materialImportState: readStoredMaterialImportState(project?.path),
+  }),
   setFileTree: (fileTree) => set({ fileTree }),
   setSelectedFile: (selectedFile) => set({ selectedFile, selectedTrashItem: null }),
   setSelectedTrashItem: (selectedTrashItem) => set({ selectedTrashItem, selectedFile: null }),
@@ -697,7 +810,10 @@ export const useWikiStore = create<WikiState>((set) => ({
   finalChapterSave: null,
   lintRun: null,
   reviewRun: null,
+  reviewAbortController: null,
   theme: "light",
+
+  materialImportState: readStoredMaterialImportState(),
 
   setLlmConfig: (llmConfig) => set({ llmConfig }),
   setAiChatModel: (aiChatModel) => set({ aiChatModel }),
@@ -729,9 +845,23 @@ export const useWikiStore = create<WikiState>((set) => ({
     if (state.reviewRun?.runId !== runId) return {}
     return { reviewRun: { ...state.reviewRun, ...reviewRun } }
   }),
-  clearTransientTaskState: () => set({ finalChapterSave: null, lintRun: null, reviewRun: null }),
+  setReviewAbortController: (controller) => set({ reviewAbortController: controller }),
+  stopReviewRun: () => {
+    const controller = get().reviewAbortController
+    if (controller) {
+      controller.abort()
+      set({ reviewAbortController: null })
+    }
+  },
+  clearTransientTaskState: () => set({ finalChapterSave: null, lintRun: null, reviewRun: null, reviewAbortController: null }),
   setTheme: (theme) => set({ theme }),
   bumpDataVersion: () => set((state) => ({ dataVersion: state.dataVersion + 1 })),
+  setMaterialImportState: (materialImportState) => {
+    set((state) => {
+      persistMaterialImportState(state.project?.path, materialImportState)
+      return { materialImportState }
+    })
+  },
 }))
 
 export type { WikiState, LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProxyConfig, ScheduledImportConfig, SourceWatchConfig }

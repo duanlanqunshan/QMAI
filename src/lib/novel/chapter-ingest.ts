@@ -17,6 +17,7 @@ import { createChapterPipeline } from "./chapter-pipeline"
 import { mergeSnapshotTimeline } from "./timeline"
 import { buildStructuredMemoryDocuments, isValidMemorySnapshot } from "./memory-rebuild"
 import { clearGraphCache } from "@/lib/graph-relevance"
+import { resolveNovelModel } from "./model-resolver"
 
 export interface ValidationWarning {
   type: "entity_new" | "canon_conflict"
@@ -294,14 +295,14 @@ export interface IngestResult {
 export async function ingestChapter(
   projectPath: string,
   chapterPath: string,
-  reviewModel?: string,
 ): Promise<IngestResult> {
   const pp = normalizePath(projectPath)
   const novelMode = useWikiStore.getState().novelMode
   if (!novelMode) return { snapshot: null }
 
   const llmConfig = useWikiStore.getState().llmConfig
-  const runtimeLlmConfig = reviewModel?.trim() ? { ...llmConfig, model: reviewModel.trim() } : llmConfig
+  const novelConfig = useWikiStore.getState().novelConfig
+  const runtimeLlmConfig = resolveNovelModel(llmConfig, novelConfig, "extract")
   if (!hasUsableLlm(runtimeLlmConfig)) return { snapshot: null, failReason: "no_llm" }
 
   const content = await readFile(chapterPath)
@@ -508,6 +509,112 @@ function normalizeOutlineIngestError(err: unknown): Error {
   return new Error(message)
 }
 
+function robustParseJson(rawText: string): any {
+  let text = rawText.trim()
+  const markdownMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (markdownMatch) {
+    text = markdownMatch[1].trim()
+  }
+
+  const startIdx = text.indexOf("{")
+  const startArrIdx = text.indexOf("[")
+  let firstCharIdx = -1
+  if (startIdx >= 0 && startArrIdx >= 0) {
+    firstCharIdx = Math.min(startIdx, startArrIdx)
+  } else {
+    firstCharIdx = Math.max(startIdx, startArrIdx)
+  }
+
+  if (firstCharIdx < 0) {
+    throw new Error("无法在模型响应中找到 JSON 的起始位置")
+  }
+  text = text.slice(firstCharIdx)
+
+  let clean = ""
+  const stack: ("{" | "[")[] = []
+  let inString = false
+  let isEscaped = false
+  
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    
+    if (inString) {
+      if (isEscaped) {
+        clean += char
+        isEscaped = false
+      } else if (char === "\\") {
+        clean += char
+        isEscaped = true
+      } else if (char === '"') {
+        clean += char
+        inString = false
+      } else if (char === "\n") {
+        clean += "\\n"
+      } else if (char === "\r") {
+        clean += "\\r"
+      } else {
+        clean += char
+      }
+    } else {
+      if (char === '"') {
+        inString = true
+        clean += char
+      } else if (char === "{") {
+        stack.push("{")
+        clean += char
+      } else if (char === "[") {
+        stack.push("[")
+        clean += char
+      } else if (char === "}") {
+        if (stack[stack.length - 1] === "{") {
+          stack.pop()
+        }
+        clean += char
+      } else if (char === "]") {
+        if (stack[stack.length - 1] === "[") {
+          stack.pop()
+        }
+        clean += char
+      } else {
+        clean += char
+      }
+    }
+  }
+
+  if (inString) {
+    clean += '"'
+  }
+
+  while (stack.length > 0) {
+    const top = stack.pop()
+    if (top === "{") {
+      clean += "}"
+    } else if (top === "[") {
+      clean += "]"
+    }
+  }
+
+  clean = clean.replace(/,\s*([}\]])/g, "$1")
+
+  // 修补 LLM 偶发把空字段写成 `"key":}}` 或 `"key":]}` 这种缺值模式
+  // （按 schema 这里本应是数组 `[` 或对象 `{`）。把紧跟在 `:` 后的右括号替换为 `[]`/`{}`。
+  clean = clean.replace(/"([^"\\]+)"\s*:\s*}/g, '"$1":{}')
+  clean = clean.replace(/"([^"\\]+)"\s*:\s*]/g, '"$1":[]')
+  clean = clean.replace(/"([^"\\]+)"\s*:\s*,/g, '"$1":"",')
+
+  try {
+    return JSON.parse(clean)
+  } catch (firstErr) {
+    try {
+      let repaired = clean.replace(/("|-?\d+|true|false|null|\]|\})\s*("[\w$-]+"\s*:)/g, "$1, $2")
+      repaired = repaired.replace(/,\s*([}\]])/g, "$1")
+      return JSON.parse(repaired)
+    } catch {
+      throw firstErr
+    }
+  }
+}
+
 async function extractSnapshotWithLLM(
   chapterNumber: number,
   chapterBody: string,
@@ -616,12 +723,7 @@ ${chapterBody.slice(0, 8000)}
     await streamChat(llmConfig, messages, callbacks, AbortSignal.timeout(DEFAULT_LLM_REQUEST_TIMEOUT_MS))
     if (streamError) throw streamError
 
-    const jsonMatch = result.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.match(/\{[\s\S]*\}/) ?? result.match(/\{[\s\S]*\}/)
-    if (!jsonMatch) {
-      throw new Error("章节快照提取失败：模型没有返回可解析的 JSON")
-    }
-
-    const parsed = JSON.parse(jsonMatch[0])
+    const parsed = robustParseJson(result)
     return normalizeChapterSnapshot({
       ...parsed,
       chapterId: parsed.chapterId || `chapter-${chapterNumber}`,

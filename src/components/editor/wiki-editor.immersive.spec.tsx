@@ -2,7 +2,7 @@
 
 import { act, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { formatChapterWriting } from "@/lib/chapter-formatting"
 import { WikiEditor } from "./wiki-editor"
 
@@ -44,7 +44,7 @@ describe("WikiEditor immersive writing", () => {
     document.body.removeChild(container)
   })
 
-  it("keeps typing on the inserted line after the parent normalizes chapter content", async () => {
+  it("keeps typing on the inserted line after the parent normalizes chapter content (manualSave mode)", async () => {
     function ControlledEditor() {
       const [content, setContent] = useState("# 第4章\n\n这个是怎么回事呢?")
       return (
@@ -52,6 +52,8 @@ describe("WikiEditor immersive writing", () => {
           content={content}
           onSave={(markdown) => setContent(formatChapterWriting(markdown))}
           immersiveWriting
+          manualSave
+          registerFlush={vi.fn()}
         />
       )
     }

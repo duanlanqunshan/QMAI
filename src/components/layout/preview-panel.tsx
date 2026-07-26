@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useCallback, useRef, useMemo, useState, useLayoutEffect } from "react"
 import { useTranslation } from "react-i18next"
-import { Check, MoreHorizontal, X } from "lucide-react"
+import { Check, MoreHorizontal, Save, X } from "lucide-react"
 import { useWikiStore } from "@/stores/wiki-store"
 import type { FinalChapterSavePhase } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
@@ -13,13 +13,13 @@ import { FilePreview } from "@/components/editor/file-preview"
 import { formatChapterWriting } from "@/lib/chapter-formatting"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { buildChapterEditorHeader } from "@/lib/chapter-editor-header"
-import { isChapterPage, isFinalChapter, parseChapterMeta, updateChapterStatus } from "@/lib/novel/chapter-meta"
-import { resolveReviewModel } from "@/lib/novel/review-model"
+import { isChapterPage, isFinalChapter, parseChapterMeta, updateChapterStatus, ensureChapterFrontmatter } from "@/lib/novel/chapter-meta"
 import { CognitionPanel } from "@/components/novel/cognition-panel"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getNextChatExpanded } from "./chat-layout"
 import { DeAiPreviewDialog } from "@/components/novel/de-ai-preview-dialog"
 import { TextTransformPreviewDialog } from "@/components/novel/text-transform-preview-dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { buildDeAiRewriteMessages } from "@/lib/novel/de-ai-adapter"
 import { startOutlineIngestTask } from "@/lib/novel/outline-generation"
 import { streamChat } from "@/lib/llm-client"
@@ -186,12 +186,18 @@ export function PreviewPanel() {
   const [selectionTransformSelection, setSelectionTransformSelection] = useState<ChapterBodySelection | null>(null)
   const [selectionTransformSourceContent, setSelectionTransformSourceContent] = useState("")
   const [selectionTransformCandidateContent, setSelectionTransformCandidateContent] = useState("")
+  const [polishInstructionOpen, setPolishInstructionOpen] = useState(false)
+  const [polishInstruction, setPolishInstruction] = useState("")
+  const [pendingSelection, setPendingSelection] = useState<ChapterBodySelection | null>(null)
   const [chapterTitleDraft, setChapterTitleDraft] = useState("")
   const [chapterTitleEditing, setChapterTitleEditing] = useState(false)
   const [chapterTitleWidthPx, setChapterTitleWidthPx] = useState(CHAPTER_TITLE_MIN_WIDTH_PX)
   const [chapterToolbarCompact, setChapterToolbarCompact] = useState(true)
   const [chapterToolbarMoreOpen, setChapterToolbarMoreOpen] = useState(false)
   const [loadedFilePath, setLoadedFilePath] = useState<string | null>(null)
+  // 手动保存：章节编辑使用 local textarea state，只有点击"保存" / Ctrl+S 才落盘
+  const [chapterDirty, setChapterDirty] = useState(false)
+  const chapterFlushRef = useRef<(() => void) | null>(null)
   // Snapshot of what was most recently loaded from disk. Milkdown re-emits
   // `markdownUpdated` on initial parse (before the user types anything),
   // which used to trigger an auto-save that could write back a placeholder
@@ -239,16 +245,22 @@ export function PreviewPanel() {
     return { targetPath, markdown: normalized }
   }, [project, setFileContent, setFileTree, bumpDataVersion])
 
-  const flushChapterBeforeLeave = useCallback(async (path: string | null, markdown: string) => {
+  const flushChapterBeforeLeave = useCallback(async (path: string | null, _markdown: string) => {
     if (!path || !isChapterPath(path)) return
     if (finalChapterSave?.saving && finalChapterSave.filePath === path) return
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
     }
-    if (markdown === lastLoadedRef.current) return
+    // 手动保存模式下，先把 textarea 内未保存内容 flush 进 store / 文件
+    if (chapterFlushRef.current) {
+      chapterFlushRef.current()
+    }
+    const flushedMarkdown = fileContentRef.current
+    if (flushedMarkdown === lastLoadedRef.current) return
     try {
-      await syncChapterToCanonicalPath(path, markdown)
+      await syncChapterToCanonicalPath(path, flushedMarkdown)
+      setChapterDirty(false)
     } catch (err) {
       console.error("切换章节前同步文件失败:", err)
     }
@@ -351,6 +363,31 @@ export function PreviewPanel() {
     [selectedFile, setFileContent, bumpDataVersion]
   )
 
+  // 手动保存路径：章节编辑模式下由"保存"按钮 / Ctrl+S 触发，
+  // 子组件 WritingTextarea 暴露 flushNow()，发回 markdown 后走原 handleSave 入盘。
+  const handleChapterFlushed = useCallback((markdown: string) => {
+    handleSave(markdown)
+    setChapterDirty(false)
+  }, [handleSave])
+
+  const flushChapterToDisk = useCallback(() => {
+    chapterFlushRef.current?.()
+  }, [])
+
+  // Ctrl+S / Cmd+S 快捷键：仅在章节路径下触发手动保存
+  useEffect(() => {
+    if (!selectedFile || !isChapterPath(selectedFile)) return
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+        e.preventDefault()
+        e.stopPropagation()
+        chapterFlushRef.current?.()
+      }
+    }
+    window.addEventListener("keydown", handler)
+    return () => window.removeEventListener("keydown", handler)
+  }, [selectedFile])
+
   const chapterFrontmatter = useMemo(() => {
     if (!selectedFile || getFileCategory(selectedFile) !== "markdown") return null
     const parsed = parseFrontmatter(fileContent)
@@ -359,7 +396,12 @@ export function PreviewPanel() {
     return fm
   }, [fileContent, selectedFile])
 
-  const canSaveAsFinal = Boolean(novelMode && project && selectedFile && chapterFrontmatter)
+  const chapterHeader = useMemo(() => {
+    if (!selectedFile || !isChapterPath(selectedFile) || getFileCategory(selectedFile) !== "markdown") return null
+    return buildChapterEditorHeader(fileContent)
+  }, [fileContent, selectedFile])
+
+  const canSaveAsFinal = Boolean(novelMode && project && selectedFile && (chapterFrontmatter || (isChapterPath(selectedFile) && chapterHeader)))
   const alreadyFinal = chapterFrontmatter ? isFinalChapter(chapterFrontmatter) : false
   const canFormatWriting = Boolean(selectedFile && getFileCategory(selectedFile) === "markdown" && isChapterPath(selectedFile))
   const canIngestOutline = Boolean(novelMode && project && selectedFile && getFileCategory(selectedFile) === "markdown" && isOutlinePath(selectedFile))
@@ -428,18 +470,21 @@ export function PreviewPanel() {
 
   const visibleSaveStatus = (() => {
     if (!currentFinalChapterSave?.phase) return saveStatus
-    const label = phaseLabelMap[currentFinalChapterSave.phase]
+    const phase = currentFinalChapterSave.phase
     const params = currentFinalChapterSave.params
+    if (phase === "ingest_failed" && params?.message) {
+      return t("novel.chapter.ingestError", { message: params.message })
+    }
+    if (phase === "review_failed_proceed" && params?.message) {
+      return `${t("novel.chapter.reviewFailedProceeding")}（原因：${params.message}）`
+    }
+    const label = phaseLabelMap[phase]
     if (params) {
       const result = t(label, params as never)
       return typeof result === "string" ? result : saveStatus
     }
     return label
   })()
-  const chapterHeader = useMemo(() => {
-    if (!selectedFile || !isChapterPath(selectedFile) || getFileCategory(selectedFile) !== "markdown") return null
-    return buildChapterEditorHeader(fileContent)
-  }, [fileContent, selectedFile])
   const chapterDisplayTitle = chapterHeader
     ? chapterHeader.heading || (selectedFile ? getChapterTitleFromPath(selectedFile) : "")
     : ""
@@ -560,7 +605,13 @@ export function PreviewPanel() {
   }, [chapterDisplayTitle])
 
   const handleSaveAsFinal = useCallback(async () => {
-    if (!project || !selectedFile || !chapterFrontmatter) return
+    if (!project || !selectedFile || !isChapterPath(selectedFile)) return
+    if (!chapterFrontmatter && !chapterHeader) return
+    const effectiveChapterNumber =
+      (chapterFrontmatter?.chapterNumber as number | undefined)
+      ?? chapterNumber
+      ?? extractChapterNumberFromMarkdown(fileContent)
+      ?? null
 
     let savePath = selectedFile
     const projectPath = project.path
@@ -576,21 +627,23 @@ export function PreviewPanel() {
     if (novelConfig.reviewBeforeSave) {
       updatePhase(true, "reviewing")
       try {
-        const chapterNumber = chapterFrontmatter.chapterNumber as number | undefined
+        const chapterNumber = effectiveChapterNumber ?? undefined
         const { reviewChapter } = await import("@/lib/novel/review-adapter")
-        const results = await reviewChapter(project.path, fileContent, chapterNumber)
+        const reviewResults = await reviewChapter(project.path, fileContent, chapterNumber, {}, AbortSignal.timeout(300000))
+        // defensive：reviewChapter 应当总返回数组，但保险起见兜底空数组
+        const results = Array.isArray(reviewResults) ? reviewResults : []
         if (results.length > 0) {
           const reviewStore = useReviewStore.getState()
           reviewStore.addNovelReviewEntry({
-            id: `chapter-${chapterNumber}-${Date.now()}`,
+            id: `chapter-${chapterNumber ?? 0}-${Date.now()}`,
             chapterNumber: chapterNumber ?? 0,
             results,
             createdAt: new Date().toISOString(),
             resolved: false,
           })
         }
-        const errors = results.filter(r => r.severity === "error")
-        const warnings = results.filter(r => r.severity === "warning")
+        const errors = results.filter(r => r && r.severity === "error")
+        const warnings = results.filter(r => r && r.severity === "warning")
 
         if (errors.length > 0) {
           updatePhase(false, "blocked_by_review", { count: errors.length, warnings: warnings.length })
@@ -601,8 +654,10 @@ export function PreviewPanel() {
         if (warnings.length > 0) {
           updatePhase(true, "review_warnings", { count: warnings.length })
         }
-      } catch {
-        updatePhase(true, "review_failed_proceed")
+      } catch (reviewErr) {
+        const reviewErrMsg = reviewErr instanceof Error ? reviewErr.message : String(reviewErr)
+        console.error("[preview-panel] chapter review failed, proceeding to save:", reviewErr)
+        updatePhase(true, "review_failed_proceed", { message: reviewErrMsg.slice(0, 200) })
       }
     }
 
@@ -612,7 +667,13 @@ export function PreviewPanel() {
         saveTimerRef.current = null
       }
 
-      const updatedMarkdown = updateChapterStatus(fileContent, "final")
+      // 草稿章节可能不含 type:chapter / chapter_number，先补齐再改状态，
+      // 否则下游 ingestChapter 会因 isChapterPage=false 摄取失败。
+      const frontmatterReady = ensureChapterFrontmatter(fileContent, {
+        fallbackChapterNumber: effectiveChapterNumber,
+        filePath: selectedFile,
+      })
+      const updatedMarkdown = updateChapterStatus(frontmatterReady, "final")
       const syncResult = await syncChapterToCanonicalPath(selectedFile, updatedMarkdown)
       const targetPath = syncResult.targetPath
       savePath = targetPath
@@ -632,7 +693,7 @@ export function PreviewPanel() {
             await new Promise((resolve) => setTimeout(resolve, 100))
           }
           const { ingestChapter } = await import("@/lib/novel/chapter-ingest")
-          const result = await ingestChapter(project.path, targetPath, resolveReviewModel())
+          const result = await ingestChapter(project.path, targetPath)
           if (result.snapshot) {
             updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
           } else if (result.failReason === "invalid_chapter_number") {
@@ -641,8 +702,12 @@ export function PreviewPanel() {
             updatePhase(false, "ingest_not_final")
           } else if (result.failReason === "extract_failed") {
             updatePhase(false, "ingest_extract_failed")
+          } else if (result.failReason === "no_llm") {
+            updatePhase(false, "ingest_no_llm")
+          } else if (result.failReason === "not_chapter") {
+            updatePhase(false, "ingest_failed", { message: "章节 frontmatter 缺失或不是有效章节页（isChapterPage=false）。请检查章节是否含 type: chapter 或 chapter_number 字段。" })
           } else {
-            updatePhase(false, "ingest_failed")
+            updatePhase(false, "ingest_failed", { message: `ingestChapter 返回 snapshot 为空${result.failReason ? `（failReason=${result.failReason}）` : "（无 failReason）"}。可能 novelMode 未启用或 LLM 配置有误。` })
           }
         }
       } else {
@@ -655,7 +720,7 @@ export function PreviewPanel() {
     } finally {
       setIsSavingFinal(false)
     }
-  }, [chapterFrontmatter, fileContent, project, selectedFile, setFileContent, setFinalChapterSave, t, syncChapterToCanonicalPath])
+  }, [chapterFrontmatter, chapterHeader, chapterNumber, fileContent, project, selectedFile, setFileContent, setFinalChapterSave, t, syncChapterToCanonicalPath])
 
   const handleReingest = useCallback(async () => {
     if (!project || !selectedFile || !chapterFrontmatter) return
@@ -674,13 +739,21 @@ export function PreviewPanel() {
     setSaveStatus("")
     try {
       const { ingestChapter } = await import("@/lib/novel/chapter-ingest")
-      const result = await ingestChapter(projectPath, filePath, resolveReviewModel())
+      const result = await ingestChapter(projectPath, filePath)
       if (result.snapshot) {
         updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
       } else if (result.failReason === "invalid_chapter_number") {
         updatePhase(false, "ingest_no_chapter_number")
+      } else if (result.failReason === "not_final") {
+        updatePhase(false, "ingest_not_final")
+      } else if (result.failReason === "extract_failed") {
+        updatePhase(false, "ingest_extract_failed")
+      } else if (result.failReason === "no_llm") {
+        updatePhase(false, "ingest_no_llm")
+      } else if (result.failReason === "not_chapter") {
+        updatePhase(false, "ingest_failed", { message: "章节 frontmatter 缺失或不是有效章节页。请检查章节是否有 type: chapter 或 chapter_number 字段。" })
       } else {
-        updatePhase(false, "ingest_failed")
+        updatePhase(false, "ingest_failed", { message: `ingestChapter 返回 snapshot 为空${result.failReason ? `（failReason=${result.failReason}）` : "（无 failReason）"}。可能 novelMode 未启用或 LLM 配置有误。` })
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -774,14 +847,8 @@ export function PreviewPanel() {
     setDeAiPreviewOpen(false)
   }, [])
 
-  const handleSelectionAction = useCallback(async (action: ChapterSelectionAction, selection: ChapterBodySelection) => {
-    if (!selection.text.trim()) return
+  const runSelectionAction = useCallback(async (action: ChapterSelectionAction, selection: ChapterBodySelection, instruction = "") => {
     const llmConfig = useWikiStore.getState().llmConfig
-    if (!hasUsableLlm(llmConfig)) {
-      setSaveStatus("未配置可用的 AI 模型，无法处理选中文本")
-      return
-    }
-
     const actionFile = selectedFileRef.current
     const actionLabel = action === "polish" ? "AI润色" : "去AI味"
     setSaveStatus(`${actionLabel}处理中...`)
@@ -794,7 +861,7 @@ export function PreviewPanel() {
       await streamChat(
         llmConfig,
         action === "polish"
-          ? buildPolishSelectionMessages(selection.text)
+          ? buildPolishSelectionMessages(selection.text, instruction)
           : buildDeAiRewriteMessages(selection.text, customDeAiSkill || undefined),
         {
           onToken: (token) => {
@@ -822,7 +889,32 @@ export function PreviewPanel() {
       console.error(`${actionLabel}失败:`, err)
       setSaveStatus(`${actionLabel}失败：${message}`)
     }
-  }, [])
+  }, [project?.path])
+
+  const handleSelectionAction = useCallback(async (action: ChapterSelectionAction, selection: ChapterBodySelection) => {
+    if (!selection.text.trim()) return
+    const llmConfig = useWikiStore.getState().llmConfig
+    if (!hasUsableLlm(llmConfig)) {
+      setSaveStatus("未配置可用的 AI 模型，无法处理选中文本")
+      return
+    }
+
+    if (action === "polish") {
+      setPendingSelection(selection)
+      setPolishInstruction("")
+      setPolishInstructionOpen(true)
+      return
+    }
+
+    void runSelectionAction(action, selection)
+  }, [runSelectionAction])
+
+  const handlePolishSubmit = useCallback(() => {
+    if (!pendingSelection) return
+    setPolishInstructionOpen(false)
+    void runSelectionAction("polish", pendingSelection, polishInstruction)
+    setPendingSelection(null)
+  }, [pendingSelection, polishInstruction, runSelectionAction])
 
   const handleApplySelectionTransform = useCallback(() => {
     if (!selectionTransformSelection || !selectionTransformCandidateContent) return
@@ -1001,31 +1093,7 @@ export function PreviewPanel() {
               </button>
               {chapterToolbarMoreOpen ? (
                 <div className="absolute right-0 top-8 z-30 w-40 rounded-md border bg-popover p-1 text-xs text-popover-foreground shadow-lg">
-                  {chapterHeader ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChapterToolbarMoreOpen(false)
-                        setChatExpanded(getNextChatExpanded(chatExpanded))
-                      }}
-                      className="block w-full rounded px-2 py-1.5 text-left hover:bg-accent"
-                    >
-                      {chatExpanded ? t("preview.closeChatSession", { defaultValue: "关闭会话栏" }) : t("preview.openChatSession", { defaultValue: "打开会话栏" })}
-                    </button>
-                  ) : null}
-                  {chapterHeader ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChapterToolbarMoreOpen(false)
-                        void handleDeAiProcess()
-                      }}
-                      disabled={deAiProcessing}
-                      className="block w-full rounded px-2 py-1.5 text-left hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {deAiProcessing ? "处理中" : "去AI味"}
-                    </button>
-                  ) : null}
+
                   {canIngestOutline ? (
                     <button
                       type="button"
@@ -1117,7 +1185,7 @@ export function PreviewPanel() {
               ) : null}
             </div>
           ) : null}
-          {!chapterToolbarCompact && chapterHeader ? (
+          {chapterHeader ? (
             <button
               type="button"
               onClick={() => setChatExpanded(getNextChatExpanded(chatExpanded))}
@@ -1129,7 +1197,7 @@ export function PreviewPanel() {
               {t("preview.chatSession", { defaultValue: "AI会话" })}
             </button>
           ) : null}
-          {!chapterToolbarCompact && chapterHeader ? (
+          {chapterHeader ? (
             <div className="relative shrink-0">
               <button
                 type="button"
@@ -1218,6 +1286,22 @@ export function PreviewPanel() {
               {t("novel.cognition.title")}
             </button>
           ) : null}
+          {isChapterPath(selectedFile) ? (
+            <button
+              type="button"
+              onClick={() => flushChapterToDisk()}
+              disabled={!chapterDirty}
+              className={`shrink-0 inline-flex items-center gap-1 rounded border px-2 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                chapterDirty
+                  ? "border-amber-500/60 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                  : "border-border text-foreground hover:bg-accent"
+              }`}
+              title={chapterDirty ? "保存到文件（Ctrl+S）" : "无待保存内容"}
+            >
+              <Save className="h-3.5 w-3.5" />
+              {chapterDirty ? "保存*" : "保存"}
+            </button>
+          ) : null}
           <button
             onClick={() => setSelectedFile(null)}
             className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent"
@@ -1244,6 +1328,10 @@ export function PreviewPanel() {
             immersiveWriting={isChapterPath(selectedFile)}
             onSelectionAction={isChapterPath(selectedFile) ? handleSelectionAction : undefined}
             highlightRequest={isChapterPath(selectedFile) ? activeHighlightRequest : null}
+            manualSave={isChapterPath(selectedFile)}
+            onFlushed={isChapterPath(selectedFile) ? handleChapterFlushed : undefined}
+            registerFlush={isChapterPath(selectedFile) ? (fn) => { chapterFlushRef.current = fn } : undefined}
+            onDirtyChange={isChapterPath(selectedFile) ? setChapterDirty : undefined}
             onHighlightHandled={() => {
               if (activeHighlightRequest) setPendingEditorHighlight(null)
             }}
@@ -1302,6 +1390,42 @@ export function PreviewPanel() {
         onApply={handleApplySelectionTransform}
         onClose={handleCloseSelectionTransform}
       />
+      <Dialog open={polishInstructionOpen} onOpenChange={setPolishInstructionOpen}>
+        <DialogContent className="sm:max-w-[480px]">
+          <DialogHeader>
+            <DialogTitle>AI 修改/润色选区</DialogTitle>
+            <DialogDescription>
+              请输入你对当前选中文字片段的具体修改要求（留空则执行默认精细润色）。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="my-4">
+            <textarea
+              className="w-full min-h-[80px] rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 resize-y"
+              placeholder="例如：删除括号/特定符号；将语气改得更生动/更古朴；扩写一些动作细节..."
+              value={polishInstruction}
+              onChange={(e) => setPolishInstruction(e.target.value)}
+              rows={3}
+              autoFocus
+            />
+          </div>
+          <DialogFooter className="gap-2">
+            <button
+              type="button"
+              className="rounded border border-border px-3 py-1.5 text-xs text-foreground hover:bg-accent"
+              onClick={() => setPolishInstructionOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+              onClick={handlePolishSubmit}
+            >
+              开始修改
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

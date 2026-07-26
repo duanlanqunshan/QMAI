@@ -61,5 +61,14 @@ soul文档软件更新分析.md
 .codex-*.log
 .trae/
 
+# === AI 工具/助手配置（与软件功能无关，仅本地使用）===
+.agents/
+.agents.claude/
+.claude/
+.opencode/
+
+# === 本地更新日志/技术文档（与软件功能无关）===
+GenxinLOG/
+
 # === 杂项 ===
 /1.txt

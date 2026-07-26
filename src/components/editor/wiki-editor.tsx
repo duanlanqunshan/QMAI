@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react"
 import { Editor, rootCtx, defaultValueCtx } from "@milkdown/kit/core"
 import { commonmark } from "@milkdown/kit/preset/commonmark"
 import { gfm } from "@milkdown/kit/preset/gfm"
@@ -10,12 +10,10 @@ import { Milkdown, MilkdownProvider, useEditor } from "@milkdown/react"
 import "@milkdown/theme-nord/style.css"
 import "katex/dist/katex.min.css"
 import { Pencil, Eye } from "lucide-react"
-import { formatChapterWriting } from "@/lib/chapter-formatting"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { FrontmatterPanel } from "@/components/editor/frontmatter-panel"
 import { WikiReader } from "@/components/editor/wiki-reader"
 import {
-  rebuildChapterBody,
   splitChapterHeading,
   type ChapterBodySelection,
   type ChapterSelectionAction,
@@ -34,6 +32,10 @@ interface WritingTextareaProps {
   onSelectionAction?: (action: ChapterSelectionAction, selection: ChapterBodySelection) => void
   highlightRequest?: PendingEditorHighlight | null
   onHighlightHandled?: () => void
+  manualSave?: boolean
+  onFlushed?: (markdown: string) => void
+  registerFlush?: (flush: (() => void) | null) => void
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 interface FloatingToolbarPosition {
@@ -48,42 +50,105 @@ function WritingTextarea({
   onSelectionAction,
   highlightRequest,
   onHighlightHandled,
+  manualSave = false,
+  onFlushed,
+  registerFlush,
+  onDirtyChange,
 }: WritingTextareaProps) {
   const initial = useMemo(() => splitChapterHeading(content), [content])
   const [heading, setHeading] = useState(initial.heading)
   const [value, setValue] = useState(initial.body)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const previousBodyRef = useRef(initial.body)
+  const lastSavedBodyRef = useRef(initial.body)
   const [selection, setSelection] = useState<ChapterBodySelection | null>(null)
   const [toolbarPosition, setToolbarPosition] = useState<FloatingToolbarPosition | null>(null)
+
+  const savedSelectionStartRef = useRef<number | null>(null)
+  const savedSelectionEndRef = useRef<number | null>(null)
+  const savedScrollTopRef = useRef<number | null>(null)
+  const savedScrollLeftRef = useRef<number | null>(null)
+
+  const notifyDirty = useCallback((dirty: boolean) => {
+    onDirtyChange?.(dirty)
+  }, [onDirtyChange])
+
+  const flushNow = useCallback(() => {
+    const current = textareaRef.current?.value ?? value
+    const h = heading
+    const markdown = h ? `# ${h}\n\n${current}` : current
+    lastSavedBodyRef.current = current
+    notifyDirty(false)
+    if (manualSave) {
+      onFlushed?.(markdown)
+    } else {
+      onSave(markdown)
+    }
+  }, [heading, value, manualSave, onFlushed, onSave, notifyDirty])
+
+  useEffect(() => {
+    registerFlush?.(flushNow)
+    return () => registerFlush?.(null)
+  }, [flushNow, registerFlush])
 
   useEffect(() => {
     const { heading: h, body: b } = splitChapterHeading(content)
     if (document.activeElement === textareaRef.current) {
-      const normalizedDraft = splitChapterHeading(formatChapterWriting(rebuildChapterBody(heading, value)))
-      if (normalizedDraft.heading === h && normalizedDraft.body === b && (heading !== h || value !== b)) {
-        previousBodyRef.current = value
-        return
-      }
+      previousBodyRef.current = b
+      // manualSave 模式下：用户正在编辑，外部 content 的更新一律忽略，
+      // 避免回写导致 textarea 重渲染、光标跳动
+      if (manualSave) return
     }
-    const previousBody = previousBodyRef.current
+
+    const el = textareaRef.current
+    if (el) {
+      savedSelectionStartRef.current = el.selectionStart
+      savedSelectionEndRef.current = el.selectionEnd
+      savedScrollTopRef.current = el.scrollTop
+      savedScrollLeftRef.current = el.scrollLeft
+    }
+
     previousBodyRef.current = b
+    lastSavedBodyRef.current = b
+    notifyDirty(false)
     setHeading(h)
     setValue(b)
     setSelection(null)
     setToolbarPosition(null)
-    if (!autoFocus) return
-    requestAnimationFrame(() => {
-      const el = textareaRef.current
-      if (!el) return
-      const shouldMoveCaretToEnd = document.activeElement !== el || (previousBody.length === 0 && b.length > 0)
-      el.focus()
-      if (shouldMoveCaretToEnd) {
-        const caret = el.value.length
-        el.setSelectionRange(caret, caret)
+  }, [content, manualSave, notifyDirty])
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+
+    if (savedScrollTopRef.current !== null) {
+      const start = savedSelectionStartRef.current
+      const end = savedSelectionEndRef.current
+      const scrollTop = savedScrollTopRef.current
+      const scrollLeft = savedScrollLeftRef.current
+
+      // 重置记录
+      savedSelectionStartRef.current = null
+      savedSelectionEndRef.current = null
+      savedScrollTopRef.current = null
+      savedScrollLeftRef.current = null
+
+      if (start !== null && end !== null) {
+        el.setSelectionRange(start, end)
       }
-    })
-  }, [content, autoFocus])
+      if (scrollTop !== null) {
+        el.scrollTop = scrollTop
+      }
+      if (scrollLeft !== null) {
+        el.scrollLeft = scrollLeft
+      }
+    } else if (autoFocus && document.activeElement !== el) {
+      // 首次加载或聚焦时
+      el.focus()
+      const caret = el.value.length
+      el.setSelectionRange(caret, caret)
+    }
+  }, [value, autoFocus])
 
   const rebuild = useCallback((h: string, b: string) => {
     onSave(h ? `# ${h}\n\n${b}` : b)
@@ -243,7 +308,11 @@ function WritingTextarea({
           setValue(next)
           setSelection(null)
           setToolbarPosition(null)
-          rebuild(heading, next)
+          if (manualSave) {
+            notifyDirty(next !== lastSavedBodyRef.current)
+          } else {
+            rebuild(heading, next)
+          }
         }}
         onSelect={refreshSelection}
         onMouseUp={refreshSelection}
@@ -266,7 +335,11 @@ function WritingTextarea({
           const end = target.selectionEnd
           const next = `${value.slice(0, start)}\n　　${value.slice(end)}`
           setValue(next)
-          rebuild(heading, next)
+          if (manualSave) {
+            notifyDirty(next !== lastSavedBodyRef.current)
+          } else {
+            rebuild(heading, next)
+          }
           requestAnimationFrame(() => {
             const caret = start + 3
             target.selectionStart = caret
@@ -329,6 +402,10 @@ interface WikiEditorProps {
   onSelectionAction?: (action: ChapterSelectionAction, selection: ChapterBodySelection) => void
   highlightRequest?: PendingEditorHighlight | null
   onHighlightHandled?: () => void
+  manualSave?: boolean
+  onFlushed?: (markdown: string) => void
+  registerFlush?: (flush: (() => void) | null) => void
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 function wrapBareMathBlocks(text: string): string {
@@ -346,6 +423,10 @@ export function WikiEditor({
   onSelectionAction,
   highlightRequest,
   onHighlightHandled,
+  manualSave = false,
+  onFlushed,
+  registerFlush,
+  onDirtyChange,
 }: WikiEditorProps) {
   // Default to read mode (ReactMarkdown render). Edit mode swaps
   // in Milkdown WYSIWYG. We default to read because:
@@ -432,6 +513,10 @@ export function WikiEditor({
                 onSelectionAction={onSelectionAction}
                 highlightRequest={highlightRequest}
                 onHighlightHandled={onHighlightHandled}
+                manualSave={manualSave}
+                onFlushed={onFlushed}
+                registerFlush={registerFlush}
+                onDirtyChange={onDirtyChange}
               />
             </div>
           </div>

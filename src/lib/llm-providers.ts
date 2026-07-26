@@ -56,6 +56,7 @@ export interface RequestOverrides {
   max_tokens?: number
   stop?: string | string[]
   reasoning?: ReasoningConfig
+  stream?: boolean
 }
 
 interface ProviderConfig {
@@ -154,15 +155,33 @@ export function withCustomOriginHeader(headers: Record<string, string>, url: str
 }
 
 function parseOpenAiLine(line: string): string | null {
-  if (!line.startsWith("data: ")) return null
-  const data = line.slice(6).trim()
+  const trimmedLine = line.trim()
+  if (!trimmedLine.startsWith("data: ")) {
+    if (trimmedLine.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmedLine) as { error?: { message?: string } }
+        if (parsed.error?.message) {
+          throw new Error(`模型接口返回错误：${parsed.error.message}`)
+        }
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("模型接口返回错误")) throw e
+      }
+    }
+    return null
+  }
+  const data = trimmedLine.slice(6).trim()
   if (data === "[DONE]") return null
   try {
     const parsed = JSON.parse(data) as {
-      choices: Array<{ delta: { content?: string } }>
+      choices?: Array<{ delta?: { content?: string } }>
+      error?: { message?: string }
+    }
+    if (parsed.error?.message) {
+      throw new Error(`模型接口返回错误：${parsed.error.message}`)
     }
     return parsed.choices?.[0]?.delta?.content ?? null
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("模型接口返回错误")) throw err
     return null
   }
 }
@@ -274,7 +293,7 @@ function buildOpenAiBody(
     role: m.role,
     content: toOpenAiContent(m.content),
   }))
-  return { messages: translated, stream: true, ...stripWireAgnosticOverrides(overrides) }
+  return { messages: translated, stream: overrides?.stream ?? true, ...stripWireAgnosticOverrides(overrides) }
 }
 
 function toResponsesContent(content: string | ContentBlock[]): unknown {
@@ -318,8 +337,8 @@ function buildResponsesBody(
   return body
 }
 
-function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<RequestOverrides, "reasoning"> {
-  const { reasoning: _reasoning, ...rest } = overrides ?? {}
+function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<RequestOverrides, "reasoning" | "stream"> {
+  const { reasoning: _reasoning, stream: _stream, ...rest } = overrides ?? {}
   return rest
 }
 
@@ -349,6 +368,22 @@ function isKimiEndpoint(config: LlmConfig): boolean {
   return /(^|[/:.-])kimi([/:.-]|$)/i.test(config.model)
     || /moonshot/i.test(config.model)
     || /api\.moonshot\.(ai|cn)/i.test(config.customEndpoint)
+}
+
+function isNvidiaNimEndpoint(config: LlmConfig): boolean {
+  return /integrate\.api\.nvidia\.com/i.test(config.customEndpoint)
+      || /build\.nvidia\.com/i.test(config.customEndpoint)
+}
+
+function adaptNvidiaNimBody(config: LlmConfig, body: Record<string, unknown>): void {
+  if (!isNvidiaNimEndpoint(config)) return
+  if (typeof body.temperature === "number" && body.temperature < 0.01) {
+    body.temperature = 0.6
+  }
+  // 部分 NIM 模型（如 minimaxai/minimax-m3）未设置 max_tokens 会触发服务端 500 报错
+  if (body.max_tokens === undefined) {
+    body.max_tokens = 4096
+  }
 }
 
 function isOpenAiStrictCompletionModel(config: LlmConfig): boolean {
@@ -400,6 +435,7 @@ function buildOpenAiCompatibleBody(
   const body: Record<string, unknown> = buildOpenAiBody(messages, stripWireAgnosticOverrides(overrides))
   adaptOpenAiStrictCompletionBody(config, body)
   adaptKimiBody(config, body)
+  adaptNvidiaNimBody(config, body)
 
   if (isDeepSeekEndpoint(config)) {
     // DeepSeek V4 thinking mode. `thinking.type=disabled` is the most

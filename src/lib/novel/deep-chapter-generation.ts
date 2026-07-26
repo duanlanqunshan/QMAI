@@ -186,9 +186,11 @@ export async function runDeepChapterGeneration(
     input.chapterNumber,
   )
   assertNotAborted(signal)
+  const novelConfig = useWikiStore.getState().novelConfig
+  const contextBudget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
   const contextPrompt = [
     previousChaptersAnalysis ? `## 前情分析\n\n${previousChaptersAnalysis}` : "",
-    deps.contextPackToPrompt(contextPack),
+    deps.contextPackToPrompt(contextPack, contextBudget),
     input.dismantlingReferenceDirective,
   ].filter(Boolean).join("\n\n")
 

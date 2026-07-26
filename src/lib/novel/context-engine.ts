@@ -78,8 +78,13 @@ export async function buildContextPack(
   const registry = createDataSourceRegistry()
   const rawData = await registry.loadAll(context)
   
-  // 从原始数据构建上下文包
-  return buildContextPackFromRawData(rawData, context)
+  // 从原始数据构建上下文包，捕获并降级任何构建错误
+  try {
+    return buildContextPackFromRawData(rawData, context)
+  } catch (error) {
+    console.warn("[buildContextPack] Context pack building failed, using fallback:", error)
+    return fallbackContextPack(context)
+  }
 }
 
 /**
@@ -182,7 +187,11 @@ async function buildContextPackFromRawData(
   ], "\n\n")
   
   // 构建修订指令
-  const revisionDirectives = buildRevisionDirectives(rawData.revisionFeedback)
+  const revisionDirectives = buildRevisionDirectives(
+    rawData.revisionFeedback && typeof rawData.revisionFeedback === 'object'
+      ? rawData.revisionFeedback
+      : { mustFix: [], shouldImprove: [], carryToNextChapter: [] },
+  )
   
   // 构建角色氛围上下文（依赖其他数据）
   const characterAuras = await buildCharacterAuraContext(context.projectPath, context.task, {
@@ -190,7 +199,7 @@ async function buildContextPackFromRawData(
       chapterGoal,
       rawData.chapterOutline,
       rawData.fallbackCharacterStates,
-      rawData.snapshots.characterStates,
+      rawData.snapshots?.characterStates,
       rawData.cognitionText,
     ], "\n\n"),
   })
@@ -1059,4 +1068,33 @@ export function contextPackToPrompt(pack: ContextPack, tokenBudget?: number): st
   }
 
   return fullPrompt
+}
+
+/**
+ * 上下文构建降级：当 buildContextPackFromRawData 因数据问题崩溃时，返回一个最小可用上下文包。
+ */
+function fallbackContextPack(context: ContextLoadContext): ContextPack {
+  return {
+    task: context.task,
+    chapterGoal: "",
+    outline: "",
+    recentSummaries: [],
+    previousChapterEnding: "",
+    characterStates: "",
+    soulDoc: "",
+    characterAuras: "",
+    cognitionStates: "",
+    foreshadowingStates: "",
+    timeline: "",
+    terminologyGuard: "",
+    relatedSettings: "",
+    canonRules: "",
+    writingStyle: "",
+    searchResults: "",
+    graphSearchResults: "",
+    mustDo: "",
+    mustAvoid: "",
+    nextChapterAdvice: "",
+    revisionDirectives: "",
+  }
 }

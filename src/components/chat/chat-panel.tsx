@@ -45,7 +45,7 @@ import {
 } from "./chat-resume"
 import { getCopyableAssistantContent } from "@/lib/chat-copy-content"
 import { buildModelSelectOptions } from "@/components/settings/model-select-input"
-import { isChatEditRequest, resolveChatEditTarget, validateStructuredChapterEditResult } from "@/lib/novel/chat-edit-mode"
+import { resolveChatEditTarget, validateStructuredChapterEditResult } from "@/lib/novel/chat-edit-mode"
 import { backupChapterFile } from "@/lib/novel/chapter-backup"
 import { decideChapterSaveStrategy, detectGeneratedTargetChapterNumber } from "@/lib/novel/chapter-save-strategy"
 import { normalizeChapterEditFile } from "@/lib/novel/chapter-edit-file"
@@ -222,6 +222,7 @@ export function ChatPanel() {
   const [composerExcludeElements, setComposerExcludeElements] = useState("")
   const [composerStyleReq, setComposerStyleReq] = useState("")
   const [composerOutline, setComposerOutline] = useState("")
+  const [composerModificationReq, setComposerModificationReq] = useState("")
   const closeSoulDialog = useCallback((confirmed: boolean) => {
     const resolver = soulDialogResolverRef.current
     soulDialogResolverRef.current = null
@@ -245,6 +246,7 @@ export function ChatPanel() {
     setComposerExcludeElements("")
     setComposerStyleReq("")
     setComposerOutline("")
+    setComposerModificationReq("")
     if (selectedFile) {
       try {
         const outNum = await readSelectedChapterNumberForFile(selectedFile)
@@ -430,7 +432,7 @@ export function ChatPanel() {
       const effectiveChatLlmConfig = aiChatModel.trim()
         ? { ...llmConfig, model: aiChatModel.trim() }
         : llmConfig
-      const shouldUseEditMode = novelMode && chatEditModeEnabled && isChatEditRequest(text)
+      const shouldUseEditMode = novelMode && chatEditModeEnabled
       const goldenThreeChapter = novelMode
         ? detectGoldenThreeChapterRequest(text, effectiveTaskRoute?.chapterNumber)
         : undefined
@@ -1065,6 +1067,9 @@ export function ChatPanel() {
     if (composerStyleReq.trim()) {
       parts.push(`风格要求：${composerStyleReq.trim()}`)
     }
+    if (composerModificationReq.trim()) {
+      parts.push(`修改需求/附加指令：${composerModificationReq.trim()}`)
+    }
     if (composerOutline.trim()) {
       parts.push(`章节大纲参考：\n${composerOutline.trim()}`)
     }
@@ -1074,7 +1079,7 @@ export function ChatPanel() {
   }, [
     composerChapterNumber, composerChapterTitle, composerStoryGoal,
     composerPerspectiveChar, composerIncludeElements, composerExcludeElements,
-    composerStyleReq, composerOutline, handleSend,
+    composerStyleReq, composerOutline, composerModificationReq, handleSend,
   ])
 
   const handleStop = useCallback(() => {
@@ -1460,38 +1465,34 @@ export function ChatPanel() {
                           普通模式
                         </Button>
                         <Tooltip>
-                          <TooltipTrigger
-                            render={(
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                aria-pressed={chatEditModeEnabled}
-                                className={chatEditModeEnabled ? "border-amber-500 bg-amber-50 text-amber-900 hover:bg-amber-100" : ""}
-                                onClick={() => setChatEditModeEnabled(!chatEditModeEnabled)}
-                              />
-                            )}
-                          >
-                            <FileEdit className="mr-1 h-4 w-4" />
-                            编辑章节
+                          <TooltipTrigger>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-pressed={chatEditModeEnabled}
+                              className={chatEditModeEnabled ? "border-amber-500 bg-amber-50 text-amber-900 hover:bg-amber-100" : ""}
+                              onClick={() => setChatEditModeEnabled(!chatEditModeEnabled)}
+                            >
+                              <FileEdit className="mr-1 h-4 w-4" />
+                              编辑章节
+                            </Button>
                           </TooltipTrigger>
                           <TooltipContent side="top" className="max-w-xs leading-5">
                             开启后，AI会话会读取当前章节或识别到的章节范围进行修改，并在写回前自动备份原内容。
                           </TooltipContent>
                         </Tooltip>
                         <Tooltip>
-                          <TooltipTrigger
-                            render={(
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                onClick={handleOpenChapterComposer}
-                              />
-                            )}
-                          >
-                            <FileText className="mr-1 h-4 w-4" />
-                            章纲写作
+                          <TooltipTrigger>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={handleOpenChapterComposer}
+                            >
+                              <FileText className="mr-1 h-4 w-4" />
+                              章纲写作
+                            </Button>
                           </TooltipTrigger>
                           <TooltipContent side="top" className="max-w-xs leading-5">
                             打开章纲写作对话框，填写章节目标、视角人物、包含/禁止元素、风格要求和大纲后发起AI写作。
@@ -1561,7 +1562,7 @@ export function ChatPanel() {
                 填写以下字段来指导AI写作本章内容。留空的字段将不会被注入提示词。
               </DialogDescription>
             </DialogHeader>
-            <div className="grid gap-4 overflow-y-auto max-h-[60vh] pr-1">
+            <div className="grid gap-3 overflow-y-auto max-h-[75vh] pr-2 pb-2">
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
                   <Label htmlFor="chap-num">章节号</Label>
@@ -1627,6 +1628,16 @@ export function ChatPanel() {
                   placeholder="如：对白要简洁有力，环境描写需渲染紧张氛围"
                   value={composerStyleReq}
                   onChange={(e) => setComposerStyleReq(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="mod-req">修改需求/附加指令</Label>
+                <Textarea
+                  id="mod-req"
+                  placeholder="针对本章的特殊修改要求或附加写作需求"
+                  rows={2}
+                  value={composerModificationReq}
+                  onChange={(e) => setComposerModificationReq(e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">

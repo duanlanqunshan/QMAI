@@ -37,13 +37,16 @@ export function replaceWholeChapterBody(currentMarkdown: string, replacementMark
   return rawBlock + rebuildChapterBody(heading, replacementBody)
 }
 
-export function buildPolishSelectionMessages(content: string): ChatMessage[] {
+export function buildPolishSelectionMessages(content: string, instruction = ""): ChatMessage[] {
   if (!content.trim()) throw new Error("润色内容为空，无法处理")
+  const userPrompt = instruction.trim()
+    ? `请润色修改下面选中的小说正文片段。\n修改要求：${instruction.trim()}\n\n输出仅返回修改润色后的正文片段，绝对不要有任何解释、前后缀或多余文字。\n\n选中的正文如下：\n${content}`
+    : "请润色下面选中的小说正文片段。\n\n输出仅返回润色后的正文片段，不要解释。\n\n正文如下：\n\n" + content;
   return [
     { role: "system", content: POLISH_SYSTEM_PROMPT },
     {
       role: "user",
-      content: "请润色下面选中的小说正文片段。\n\n输出仅返回润色后的正文片段，不要解释。\n\n正文如下：\n\n" + content,
+      content: userPrompt,
     },
   ]
 }

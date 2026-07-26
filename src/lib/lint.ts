@@ -192,7 +192,7 @@ async function buildSemanticNovelPrompt(
   return [
     "你是一个小说连贯性检查编辑。请根据小说上下文包检查本章是否存在连贯性和执行偏差问题。",
     "",
-    contextPackToPrompt(contextPack),
+    contextPackToPrompt(contextPack, useWikiStore.getState().novelConfig.contextTokenBudget > 0 ? useWikiStore.getState().novelConfig.contextTokenBudget : 128000),
     "",
     "请重点检查：",
     "1. 本章必须完成：是否已完成，若未完成请指出缺失推进。",

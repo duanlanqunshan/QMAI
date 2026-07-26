@@ -67,7 +67,19 @@
     "startReview": "开始审稿",
     "reviewingAction": "审查中...",
     "noResults": "暂无该维度审查结果",
-    "stats": "阻塞:{{blocking}} 高:{{high}} 中:{{medium}} 低:{{low}}"
+    "stats": "阻塞:{{blocking}} 高:{{high}} 中:{{medium}} 低:{{low}}",
+    "dimensionThinkingTitle": "六维阶段式审查",
+    "aiReviewThinkingTitle": "阶段式深度审稿",
+    "reviewingDimension": "正在审查此维度",
+    "reviewDimensionAgain": "重新审查此维度",
+    "modelNotConfigured": "审稿模型未配置，请在设置中配置 LLM",
+    "chapterNotSelected": "请先在左侧选择审查章节",
+    "aiReviewTooltip": "AI 阶段式审稿（共4个阶段，每阶段使用高级 reasoning）",
+    "aiReviewBadge": "{{count}} 项问题",
+    "stopReview": "停止审稿",
+    "chapterMismatchHint": "当前显示的审稿结果属于《{{name}}》，后台审稿仍将继续。",
+    "chapterMismatchShort": "切章节中，后台审稿继续",
+    "backToReviewChapter": "切回原章节"
   },
   "nav": {
     "wiki": "章节库",
@@ -103,7 +115,7 @@
   },
   "sidebar": {
     "knowledge": "章节",
-    "files": "大纲",
+    "files": "大纲/设定",
     "newChapter": "新建章节",
     "newVolume": "新建卷",
     "newOutline": "新建大纲",
@@ -898,7 +910,7 @@
   "novel": {
     "nav": {
       "wiki": "章节库",
-      "sources": "大纲",
+      "sources": "大纲/设定",
       "search": "剧情搜索",
       "graph": "小说图谱",
       "lint": "记忆中心",
@@ -910,7 +922,7 @@
     },
     "sidebar": {
       "knowledge": "章节",
-      "files": "大纲",
+      "files": "大纲/设定",
       "newChapter": "新建章节",
       "newVolume": "新建卷",
       "newOutline": "新建大纲",
@@ -1043,7 +1055,21 @@
       "resultsTitle": "审稿结果",
       "historyEntryTitle": "第{{chapter}}章审稿",
       "historyEntryTitleNoChapter": "AI 审稿",
+      "aiHistoryEntryTitle": "第{{chapter}}章 AI 审核",
+      "aiHistoryEntryTitleNoChapter": "AI 审核",
+      "sixDimensionHistoryEntryTitle": "第{{chapter}}章 六维审查",
+      "sixDimensionHistoryEntryTitleNoChapter": "六维审查",
+      "sixDimensionLabel": "六维",
+      "aiReviewLabel": "AI 审核",
+      "resultsTitleWithChapter": "第{{chapter}}章 {{kindLabel}}结果",
+      "resultsTitleWithChapterNoKind": "第{{chapter}}章 审稿结果",
       "runFailed": "审稿失败，请稍后重试",
+      "completed": "审核完成",
+      "completedSummary": "审核完成 · 阻塞 {{errors}} · 警告 {{warnings}} · 提示 {{infos}}",
+      "completedSummaryAllClear": "审核完成 · 未发现问题",
+      "inProgress": "审核进行中...",
+      "stopped": "审核已停止",
+      "stoppedSummary": "审核已停止 · 已完成 {{doneStages}}/4 阶段",
       "notifications": {
         "savedToWiki": "已保存到章节库",
         "savedToChapterLibrary": "已保存到章节库",
@@ -1082,7 +1108,8 @@
         "missingPage": "缺失章节",
         "confirm": "需要确认",
         "suggestion": "建议"
-      }
+      },
+      "stopped": "已停止审稿（已保留已完成的结果）"
     },
     "sources": {
       "title": "大纲库",

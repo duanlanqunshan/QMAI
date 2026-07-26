@@ -456,7 +456,7 @@ export const revisionFeedbackDataSource: DataSource<any> = {
   name: "revisionFeedback",
   priority: 15,
   async load(context: ContextLoadContext): Promise<any> {
-    if (!context.chapterNumber) return []
+    if (!context.chapterNumber) return { mustFix: [], shouldImprove: [], carryToNextChapter: [] }
     return await loadRevisionFeedbackForContext(
       context.projectPath,
       context.chapterNumber,

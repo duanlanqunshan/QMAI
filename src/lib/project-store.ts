@@ -1,7 +1,7 @@
 import { getStore } from "@/lib/web-store"
 import type { WikiProject } from "@/types/wiki"
-import type { LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProviderConfigs, ProxyConfig, ClipServerConfig, ScheduledImportConfig, SourceWatchConfig, NovelConfig, RerankConfig } from "@/stores/wiki-store"
-import { DEFAULT_NOVEL_CONFIG, DEFAULT_RERANK_CONFIG } from "@/stores/wiki-store"
+import type { LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProviderConfigs, ProxyConfig, ClipServerConfig, ScheduledImportConfig, SourceWatchConfig, NovelConfig, NovelTaskLlmConfig, RerankConfig } from "@/stores/wiki-store"
+import { DEFAULT_NOVEL_CONFIG, DEFAULT_NOVEL_TASK_LLM_CONFIG, DEFAULT_RERANK_CONFIG } from "@/stores/wiki-store"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { normalizePath } from "@/lib/path-utils"
 import { readFile, writeFile, fileExists } from "@/commands/fs"
@@ -612,6 +612,19 @@ function normalizeNovelConfig(
   config?: Partial<NovelConfig> | null,
 ): NovelConfig | null {
   if (!config) return null
+
+  const normalizeNovelTaskLlm = (taskConfig?: Partial<NovelTaskLlmConfig> | null): NovelTaskLlmConfig => ({
+    useDedicatedLlm: taskConfig?.useDedicatedLlm ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.useDedicatedLlm,
+    provider: taskConfig?.provider ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.provider,
+    apiKey: taskConfig?.apiKey ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.apiKey,
+    model: taskConfig?.model ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.model,
+    ollamaUrl: taskConfig?.ollamaUrl ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.ollamaUrl,
+    customEndpoint: taskConfig?.customEndpoint ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.customEndpoint,
+    azureApiVersion: taskConfig?.azureApiVersion ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.azureApiVersion,
+    azureModelFamily: taskConfig?.azureModelFamily ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.azureModelFamily,
+    apiMode: taskConfig?.apiMode ?? DEFAULT_NOVEL_TASK_LLM_CONFIG.apiMode,
+  })
+
   return {
     contextTokenBudget: Math.max(0, config.contextTokenBudget ?? DEFAULT_NOVEL_CONFIG.contextTokenBudget),
     recentSummaryWindow: Math.max(1, Math.min(30, config.recentSummaryWindow ?? DEFAULT_NOVEL_CONFIG.recentSummaryWindow)),
@@ -624,6 +637,12 @@ function normalizeNovelConfig(
     reviewModel: config.reviewModel ?? DEFAULT_NOVEL_CONFIG.reviewModel,
     summaryModel: config.summaryModel ?? DEFAULT_NOVEL_CONFIG.summaryModel,
     extractModel: config.extractModel ?? DEFAULT_NOVEL_CONFIG.extractModel,
+    materialImportModel: config.materialImportModel ?? DEFAULT_NOVEL_CONFIG.materialImportModel,
+    writingLlm: normalizeNovelTaskLlm(config.writingLlm),
+    reviewLlm: normalizeNovelTaskLlm(config.reviewLlm),
+    summaryLlm: normalizeNovelTaskLlm(config.summaryLlm),
+    extractLlm: normalizeNovelTaskLlm(config.extractLlm),
+    materialImportLlm: normalizeNovelTaskLlm(config.materialImportLlm),
   }
 }
 

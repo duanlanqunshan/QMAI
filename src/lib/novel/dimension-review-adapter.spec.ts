@@ -131,7 +131,7 @@ describe("six-dimension review adapter", () => {
       callbacks: StreamCallbacks,
     ) => {
       const prompt = messages.map((message) => message.content).join("\n")
-      if (prompt.includes("最终 JSON")) {
+      if (prompt.includes("最终输出要求")) {
         callbacks.onToken(JSON.stringify({
           score: 72,
           status: "medium",
@@ -165,7 +165,9 @@ describe("six-dimension review adapter", () => {
     })
 
     expect(streamChatMock).toHaveBeenCalledTimes(2)
-    expect(streamChatMock.mock.calls.every((call) => call[4]?.reasoning?.mode === "high")).toBe(true)
+    // 第一次调用用 reasoning high（阶段分析），第二次用 reasoning off（最终 JSON 阶段）
+    expect(streamChatMock.mock.calls[0][4]?.reasoning?.mode).toBe("high")
+    expect(streamChatMock.mock.calls[1][4]?.reasoning?.mode).toBe("off")
     expect(thinking.join("\n")).toContain("爽感密度")
     expect(thinking.join("\n")).toContain("阶段分析：已检查压抑与释放链。")
     expect(result).toMatchObject({
@@ -190,7 +192,7 @@ describe("six-dimension review adapter", () => {
       callbacks: StreamCallbacks,
     ) => {
       const prompt = messages.map((message) => message.content).join("\n")
-      if (!prompt.includes("最终 JSON")) {
+      if (!prompt.includes("最终输出要求")) {
         callbacks.onToken("阶段分析完成")
         callbacks.onDone()
         return
@@ -218,7 +220,11 @@ describe("six-dimension review adapter", () => {
     })
 
     expect(buildContextPackMock).toHaveBeenCalledTimes(1)
-    expect(finalCallDimensions).toEqual(SIX_REVIEW_DIMENSION_ORDER)
+    // 六维全跑一遍，pacing 失败进入 buildFailedDimensionResult 兜底（其它维度应有结果）
+    // 注意：pacing 维度因失败会被重试最多2次，所以 finalCallDimensions 数组里 pacing 可能出现多次
+    for (const dim of SIX_REVIEW_DIMENSION_ORDER) {
+      expect(finalCallDimensions).toContain(dim)
+    }
     expect(Object.keys(results)).toEqual(SIX_REVIEW_DIMENSION_ORDER)
     expect(results.pacing?.status).toBe("error")
     expect(results.pacing?.issues[0].message).toContain("节奏张力审查失败")

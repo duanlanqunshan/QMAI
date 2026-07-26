@@ -139,15 +139,28 @@ export async function streamChat(
     while (true) {
       try {
         response = await httpFetch(providerConfig.url, requestInit)
+        if (response.ok) {
+          break
+        }
+        if ([502, 503, 504].includes(response.status)) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+        }
         break
       } catch (err) {
         if (signal?.aborted || combinedSignal?.aborted) throw err
-        if (!isFetchNetworkError(err)) throw err
+        const isTransientHttp = err instanceof Error && /HTTP (502|503|504)/.test(err.message)
+        const isNetErr = isFetchNetworkError(err)
+        if (!isNetErr && !isTransientHttp) throw err
         if (timeoutFired) throw err
-        const retryDelay = NETWORK_RETRY_DELAYS_MS[attempt]
+        
+        const retryDelay = isTransientHttp
+          ? [2000, 5000, 10000][attempt]
+          : NETWORK_RETRY_DELAYS_MS[attempt]
+          
         if (retryDelay === undefined) {
+          if (isTransientHttp) throw err
           throw new Error(
-            `无法连接到模型接口：软件已自动等待并重试约 5 分钟，但仍然连接失败。` +
+            `无法连接到模型接口：软件已自动等待并重试，但仍然连接失败。` +
             `常见原因是网络不稳定、代理不可用、接口地址无法访问、服务商网关暂时中断，或本机网络环境阻断了访问。` +
             `请检查网络、代理和接口地址后再重试。接口地址：${providerConfig.url}`,
           )
@@ -332,4 +345,111 @@ export async function streamChat(
   } finally {
     reader.releaseLock()
   }
+}
+
+export async function fetchChatCompletion(
+  config: LlmConfig,
+  messages: import("./llm-providers").ChatMessage[],
+  signal?: AbortSignal,
+  requestOverrides?: RequestOverrides,
+): Promise<string> {
+  const runtimeConfig = await resolveRuntimeLocalCliConfig(config)
+  const providerConfig = getProviderConfig(runtimeConfig)
+
+  const body = providerConfig.buildBody(messages, { ...requestOverrides, stream: false })
+  const requestInit: RequestInit = {
+    method: "POST",
+    headers: {
+      ...providerConfig.headers,
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+    signal,
+  }
+
+  let response: Response
+  let attempt = 0
+  const httpFetch = await getHttpFetch()
+  while (true) {
+    try {
+      response = await httpFetch(providerConfig.url, requestInit)
+      if (response.ok) {
+        break
+      }
+      if ([502, 503, 504].includes(response.status)) {
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+      }
+      break
+    } catch (err) {
+      if (signal?.aborted) throw err
+      const isTransientHttp = err instanceof Error && /HTTP (502|503|504)/.test(err.message)
+      const isNetErr = isFetchNetworkError(err)
+      if (!isNetErr && !isTransientHttp) throw err
+      
+      const retryDelay = isTransientHttp
+        ? [2000, 5000, 10000][attempt]
+        : NETWORK_RETRY_DELAYS_MS[attempt]
+        
+      if (retryDelay === undefined) {
+        if (isTransientHttp) throw err
+        throw new Error(
+          `无法连接到模型接口：软件已自动等待并重试，但仍然连接失败。` +
+          `常见原因是网络不稳定、代理不可用、接口地址无法访问、服务商网关暂时中断，或本机网络环境阻断了访问。` +
+          `请检查网络、代理和接口地址后再重试。接口地址：${providerConfig.url}`,
+        )
+      }
+      attempt += 1
+      const shouldContinue = await waitForRetry(retryDelay, signal)
+      if (!shouldContinue) throw err
+    }
+  }
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}: ${response.statusText}`
+    try {
+      const text = await response.text()
+      if (text) detail += ` — ${text}`
+    } catch { /* ignore */ }
+    throw new Error(detail)
+  }
+
+  const contentType = response.headers.get("content-type") ?? ""
+  const text = await response.text()
+
+  if (/\/json/i.test(contentType) || text.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as {
+        choices?: Array<{ message?: { content?: string }; delta?: { content?: string } }>
+        error?: { message?: string }
+      }
+      if (parsed.error?.message) {
+        throw new Error(`模型接口返回错误：${parsed.error.message}`)
+      }
+      const choices = parsed.choices ?? []
+      if (choices.length === 0) {
+        throw new Error("服务端返回了空的 choices 数组。这通常意味着该模型在服务端暂时不可用、未部署或配置错误。")
+      }
+      const content = choices[0]?.message?.content ?? choices[0]?.delta?.content ?? ""
+      const trimmed = content.trim()
+      if (!trimmed) {
+        throw new Error("模型已连接，但非流式响应中没有可用内容。")
+      }
+      return trimmed
+    } catch (err) {
+      if (err instanceof Error && (err.message.includes("非流式响应") || err.message.includes("choices") || err.message.includes("模型接口返回错误"))) throw err
+      throw new Error(`非流式响应 JSON 解析失败：${text.slice(0, 200)}`)
+    }
+  }
+
+  const lines = text.split("\n").filter((l) => l.startsWith("data: ") && l.trim() !== "data: [DONE]")
+  let content = ""
+  for (const line of lines) {
+    const token = providerConfig.parseStream(line.trim())
+    if (token !== null) content += token
+  }
+  const trimmed = content.trim()
+  if (!trimmed) {
+    throw new Error("模型已连接，但响应中没有可用内容。")
+  }
+  return trimmed
 }

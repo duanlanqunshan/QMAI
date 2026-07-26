@@ -4,6 +4,8 @@ import i18n from "@/i18n"
 import type { NovelReviewResult } from "@/lib/novel/review-adapter"
 import {
   AlertTriangle,
+  AlertCircle,
+  XCircle,
   Copy,
   FileQuestion,
   CheckCircle2,
@@ -12,6 +14,11 @@ import {
   X,
   Check,
   Trash2,
+  Clock,
+  Cpu,
+  Square,
+  ArrowLeft,
+  Loader2,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -32,11 +39,12 @@ import {
   listGenerationHistory,
   type GenerationHistoryEntry,
 } from "@/lib/novel/generation-history"
-import { startNovelReviewRun } from "@/lib/novel/start-review-run"
+import { startNovelReviewRun, resolveReviewChapterTarget } from "@/lib/novel/start-review-run"
 import { startSixDimensionReviewRun } from "@/lib/novel/start-six-dimension-review-run"
-import { SIX_REVIEW_DIMENSIONS, type SixReviewDimensionKey } from "@/lib/novel/dimension-review-adapter"
+import { SIX_REVIEW_DIMENSIONS, type SixReviewDimensionKey, type DimensionReviewResult } from "@/lib/novel/dimension-review-adapter"
 import { streamChat } from "@/lib/llm-client"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
+import { resolveNovelModel } from "@/lib/novel/model-resolver"
 import {
   createEmptyDashboardIssueState,
   loadDashboardIssueState,
@@ -57,6 +65,14 @@ import {
   parseReviewRewritePlan,
   type ReviewRewriteEdit,
 } from "@/lib/review-rewrite-plan"
+
+/** 从路径中取末段作为章节名（用于切章节提示条显示） */
+function getFileName(path: string): string {
+  if (!path) return ""
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean)
+  const last = parts[parts.length - 1] || ""
+  return last.replace(/\.md$/i, "")
+}
 
 const typeConfig: Record<ReviewItem["type"], { icon: typeof AlertTriangle; labelKey: string; novelLabelKey: string; color: string }> = {
   contradiction: { icon: AlertTriangle, labelKey: "review.typeLabels.contradiction", novelLabelKey: "novel.review.typeLabels.contradiction", color: "text-amber-500" },
@@ -85,6 +101,118 @@ interface ReviewViewProps {
   dimensionKey?: SixReviewDimensionKey
 }
 
+/** 维度评分卡片：按 status/error/high/medium/low/pass 进行颜色编码，并展示所有 issues 详细内容 */
+function DimensionScoreCard({
+  dimensionKey,
+  result,
+}: {
+  dimensionKey: SixReviewDimensionKey
+  result: DimensionReviewResult
+}) {
+  const status = result.status as string
+  // 按 status 映射到颜色（红 / 橙 / 琥珀 / 蓝 / 绿）
+  const statusColorClass =
+    status === "error" ? "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30"
+    : status === "high" ? "bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30"
+    : status === "medium" ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30"
+    : status === "low" ? "bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30"
+    : status === "pass" ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+    : "bg-muted text-muted-foreground"
+  // 分数颜色（0-100 <40红, <60橙, <80黄, 否则绿）
+  const scoreColorClass =
+    result.score < 40 ? "text-red-600 dark:text-red-400"
+    : result.score < 60 ? "text-orange-600 dark:text-orange-400"
+    : result.score < 80 ? "text-amber-600 dark:text-amber-400"
+    : "text-emerald-600 dark:text-emerald-400"
+  // 分数环周长（半径18，stroke-width=3）
+  const radius = 18
+  const circumference = 2 * Math.PI * radius
+  const offset = circumference - (result.score / 100) * circumference
+  // severity 颜色映射
+  const severityColor = (sev: string) =>
+    sev === "error" ? "text-red-600 dark:text-red-400"
+    : sev === "warning" ? "text-orange-600 dark:text-orange-400"
+    : "text-blue-600 dark:text-blue-400"
+  const severityLabel = (sev: string) =>
+    sev === "error" ? "阻塞" : sev === "warning" ? "警告" : "提示"
+  return (
+    <div className="m-3 rounded-md border bg-muted/30 p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-3">
+        {/* 圆环进度 */}
+        <div className="relative h-12 w-12 shrink-0">
+          <svg className="h-12 w-12 -rotate-90" viewBox="0 0 40 40">
+            <circle cx="20" cy="20" r={radius} stroke="currentColor" strokeWidth="3" fill="none" className="text-muted" />
+            <circle
+              cx="20" cy="20" r={radius}
+              stroke="currentColor" strokeWidth="3" fill="none"
+              className={scoreColorClass}
+              strokeDasharray={circumference}
+              strokeDashoffset={offset}
+              strokeLinecap="round"
+            />
+          </svg>
+          <div className={`absolute inset-0 flex items-center justify-center text-sm font-semibold ${scoreColorClass}`}>
+            {result.score}
+          </div>
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="font-medium text-foreground">
+              {SIX_REVIEW_DIMENSIONS[dimensionKey].label}
+            </span>
+            <span className={`rounded border px-2 py-0.5 text-xs ${statusColorClass}`}>
+              {status}
+            </span>
+          </div>
+          {result.summary && (
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">{result.summary}</p>
+          )}
+        </div>
+      </div>
+      {/* issues 详细列表 */}
+      {result.issues && result.issues.length > 0 && (
+        <div className="mt-3 space-y-2 border-t pt-3">
+          <div className="text-xs font-medium text-muted-foreground">
+            发现问题 ({result.issues.length})
+          </div>
+          {result.issues.map((issue, idx) => (
+            <div key={idx} className="rounded border bg-background/50 p-2 text-xs">
+              <div className="flex items-center gap-2 mb-1">
+                <span className={`font-medium ${severityColor(issue.severity)}`}>
+                  {severityLabel(issue.severity)}
+                </span>
+                <span className="text-muted-foreground">·</span>
+                <span className="font-medium text-foreground flex-1 min-w-0">{issue.message}</span>
+              </div>
+              {issue.evidence && (
+                <div className="mb-1 pl-2 border-l-2 border-muted text-muted-foreground">
+                  <span className="font-medium">证据：</span>{issue.evidence}
+                </div>
+              )}
+              {issue.impact && (
+                <div className="mb-1 pl-2 border-l-2 border-muted text-muted-foreground">
+                  <span className="font-medium">影响：</span>{issue.impact}
+                </div>
+              )}
+              {issue.suggestion && (
+                <div className="pl-2 border-l-2 border-emerald-500/30 text-emerald-700 dark:text-emerald-300">
+                  <span className="font-medium">建议：</span>{issue.suggestion}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {(!result.issues || result.issues.length === 0) && result.status === "pass" && (
+        <div className="mt-3 flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400 border-t pt-3">
+          <CheckCircle2 className="h-3.5 w-3.5" />
+          <span>该维度表现良好，未发现明显问题。</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function ReviewView({
   title,
   emptyMessage,
@@ -99,7 +227,6 @@ export function ReviewView({
   const clearResolved = useReviewStore((s) => s.clearResolved)
   const project = useWikiStore((s) => s.project)
   const selectedFile = useWikiStore((s) => s.selectedFile)
-  const selectedReviewFilePath = useWikiStore((s) => s.selectedReviewFilePath)
   const fileContent = useWikiStore((s) => s.fileContent)
   const setSelectedFile = useWikiStore((s) => s.setSelectedFile)
   const setFileContent = useWikiStore((s) => s.setFileContent)
@@ -108,8 +235,27 @@ export function ReviewView({
   const setPendingEditorHighlight = useWikiStore((s) => s.setPendingEditorHighlight)
   const bumpDataVersion = useWikiStore((s) => s.bumpDataVersion)
   const reviewRun = useWikiStore((s) => s.reviewRun)
+  const stopReviewRun = useWikiStore((s) => s.stopReviewRun)
+  const selectedReviewFilePath = useWikiStore((s) => s.selectedReviewFilePath)
+  const setSelectedReviewFilePath = useWikiStore((s) => s.setSelectedReviewFilePath)
   const novelReviewResults = reviewRun?.results ?? []
   const isReviewing = reviewRun?.running ?? false
+  // 检查当前是否可用 LLM（章节选中+模型已配置）
+  const globalLlmConfig = useWikiStore((s) => s.llmConfig)
+  const novelConfig = useWikiStore((s) => s.novelConfig)
+  const llmUsable = useMemo(() => {
+    try {
+      const resolved = resolveNovelModel(globalLlmConfig, novelConfig, "review")
+      return hasUsableLlm(resolved)
+    } catch {
+      return false
+    }
+  }, [globalLlmConfig, novelConfig])
+  const hasChapter = Boolean(selectedReviewFilePath || selectedFile)
+  // 审稿运行中但用户跳到其他章节，提示条告知"当前结果属于 X 章节，可点返回"
+  const reviewFileMismatch = reviewRun?.filePath && reviewRun.filePath !== selectedReviewFilePath
+  // 审稿运行中切到其它章节不能再启动新审稿（防止同一 session 多跑）
+  const canStartReview = !isReviewing && hasChapter && llmUsable
   const reviewError = reviewRun?.error
   const [reviewHistory, setReviewHistory] = useState<GenerationHistoryEntry[]>([])
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null)
@@ -119,6 +265,7 @@ export function ReviewView({
   const [rewriteDialog, setRewriteDialog] = useState<ReviewRewriteDialogState | null>(null)
   const [rewriteBusyId, setRewriteBusyId] = useState<string | null>(null)
   const [rewriteError, setRewriteError] = useState<string | null>(null)
+  const [thinkingCollapsed, setThinkingCollapsed] = useState(false)
 
   const dimensionScoped = Boolean(dimensionKey) || resultScoreDimensionKeys !== undefined
   const selectedDimensionResult = dimensionKey ? reviewRun?.dimensionResults?.[dimensionKey] : undefined
@@ -232,15 +379,18 @@ export function ReviewView({
     item: NovelReviewActionItem,
     chapterContent: string,
     targetOriginalText?: string,
-  ): Promise<ReviewRewriteEdit[]> => {
-    const llmConfig = useWikiStore.getState().llmConfig
+  ): Promise<{ edits: ReviewRewriteEdit[]; modelName: string }> => {
+    const globalLlmConfig = useWikiStore.getState().llmConfig
+    const novelConfig = useWikiStore.getState().novelConfig
+    const resolvedConfig = resolveNovelModel(globalLlmConfig, novelConfig, "review")
+    const modelName = resolvedConfig.model || globalLlmConfig.model || "未知模型"
     const directAnchors = targetOriginalText
       ? findReviewRewriteAnchors(chapterContent, [targetOriginalText])
       : findReviewRewriteAnchors(chapterContent, [item.evidence, item.secondaryEvidence])
 
     let rawResponse = ""
     await streamChat(
-      llmConfig,
+      resolvedConfig,
       buildReviewRewritePlanMessages({
         message: item.message,
         suggestion: item.suggestion,
@@ -258,20 +408,19 @@ export function ReviewView({
           throw error
         },
       },
+      undefined,
+      // 关闭 reasoning，把全部 token 预算留给 JSON 输出，避免被推理消耗后空数组返回
+      { reasoning: { mode: "off" }, max_tokens: 8192 },
     )
+    console.info("[AI修改] 模型原始返回长度", rawResponse.length, "模型", modelName, "前300字符：\n", rawResponse.slice(0, 300))
     const parsed = parseReviewRewritePlan(rawResponse)
-    if (parsed.length > 0 || !targetOriginalText) return parsed
-    const fallbackReplacement = rawResponse
-      .trim()
-      .replace(/^```(?:json|markdown|md)?/i, "")
-      .replace(/```$/i, "")
-      .trim()
-    if (!fallbackReplacement) return []
-    return [{
+    const edits = parsed.length > 0 ? parsed : (!targetOriginalText ? [] : (rawResponse.trim() ? [{
       id: "edit-1",
-      originalText: targetOriginalText,
-      replacementText: fallbackReplacement,
-    }]
+      originalText: targetOriginalText || "",
+      replacementText: rawResponse.trim().replace(/^```(?:json|markdown|md)?/i, "").replace(/```$/i, "").trim(),
+      note: undefined
+    }] : []))
+    return { edits: edits.filter((e) => e.originalText && e.replacementText), modelName }
   }, [])
 
   const runNovelReviewAiRewrite = useCallback(async (item: NovelReviewActionItem) => {
@@ -279,9 +428,11 @@ export function ReviewView({
       showAiRewriteAlert("当前没有打开项目。")
       return
     }
-    const llmConfig = useWikiStore.getState().llmConfig
-    if (!hasUsableLlm(llmConfig)) {
-      showAiRewriteAlert("请先在设置里配置可用的 AI 模型。")
+    const globalLlmConfig = useWikiStore.getState().llmConfig
+    const novelConfig = useWikiStore.getState().novelConfig
+    const resolvedConfig = resolveNovelModel(globalLlmConfig, novelConfig, "review")
+    if (!hasUsableLlm(resolvedConfig)) {
+      showAiRewriteAlert("请先在设置里配置可用的 AI 模型，或检查审稿任务的模型设置。")
       return
     }
 
@@ -301,9 +452,11 @@ export function ReviewView({
     })
 
     try {
-      const edits = await generateNovelReviewRewriteEdits(item, chapterContent)
+      const result = await generateNovelReviewRewriteEdits(item, chapterContent)
+      const edits = result.edits
+      const modelName = result.modelName
       if (edits.length === 0) {
-        setRewriteError("AI 没有返回可用的修改项，请重新生成或检查模型设置。")
+        setRewriteError(`AI 没有返回可用的修改项（使用模型：${modelName}），请重新生成或检查模型设置。`)
         return
       }
       setRewriteDialog((current) => {
@@ -320,7 +473,8 @@ export function ReviewView({
       })
     } catch (error) {
       console.error("[ReviewView] AI review rewrite failed:", error)
-      setRewriteError(error instanceof Error ? error.message : "生成失败，请稍后重试。")
+      const msg = error instanceof Error ? error.message : "生成失败，请稍后重试。"
+      setRewriteError(`${msg}（模型：${resolveNovelModel(useWikiStore.getState().llmConfig, useWikiStore.getState().novelConfig, "review").model || "未知"}）`)
     } finally {
       setRewriteBusyId(null)
     }
@@ -348,7 +502,10 @@ export function ReviewView({
 
     const applyResult = applyReviewRewriteEditsToMarkdown(latestMarkdown, activeEdits)
     if (!applyResult.ok) {
-      setRewriteError(`有 ${applyResult.failed.length} 条原文片段没有定位到，已取消写入。请重新生成或编辑原文片段。`)
+      const failedList = applyResult.failed.map((e) => `「${e.originalText.slice(0, 30)}${e.originalText.length > 30 ? "..." : ""}」`).join("、")
+      setRewriteError(
+        `有 ${applyResult.failed.length} 条原文片段没有定位到，已取消写入。原因通常是 AI 给出的原文片段在章节中找不到、或在章节中出现多次无法安全替换。失败片段：${failedList}。可点"全部编辑"手动修改原文片段后再确认。`,
+      )
       return
     }
 
@@ -395,10 +552,10 @@ export function ReviewView({
     setRewriteError(null)
     try {
       const latestMarkdown = await readFile(rewriteDialog.targetPath).catch(() => rewriteDialog.chapterContent)
-      const edits = await generateNovelReviewRewriteEdits(rewriteDialog.item, latestMarkdown, edit.originalText)
-      const nextEdit = edits[0]
+      const result = await generateNovelReviewRewriteEdits(rewriteDialog.item, latestMarkdown, edit.originalText)
+      const nextEdit = result.edits[0]
       if (!nextEdit) {
-        setRewriteError("AI 没有返回可用的单条修改结果。")
+        setRewriteError(`AI 没有返回可用的单条修改结果（模型：${result.modelName || "未知"}）。`)
         return
       }
       setRewriteDialog((current) => {
@@ -588,62 +745,76 @@ export function ReviewView({
 
   const handleNovelReview = useCallback(async () => {
     const reviewFilePath = selectedReviewFilePath || selectedFile
-    if (!project || !reviewFilePath) return
-    const reviewFileContent = reviewFilePath === selectedFile ? fileContent : await readFile(reviewFilePath)
-    if (!reviewFileContent.trim()) return
-    if (dimensionKey) {
-      await startSixDimensionReviewRun({
+    if (!project || !reviewFilePath) {
+      console.warn("[handleNovelReview] 跳过：project 或 reviewFilePath 未就绪", { project, reviewFilePath })
+      return
+    }
+    let reviewFileContent: string
+    try {
+      reviewFileContent = reviewFilePath === selectedFile ? fileContent : await readFile(reviewFilePath)
+    } catch (err) {
+      console.error("[handleNovelReview] 读取审查章节失败:", err)
+      useWikiStore.getState().setReviewRun({
+        runId: `${Date.now()}-${Math.random()}`,
+        projectPath: project.path,
+        filePath: reviewFilePath,
+        running: false,
+        results: [],
+        dimensionResults: {},
+        dimensionThinking: {},
+        modelName: "",
+        error: `读取章节失败：${err instanceof Error ? err.message : String(err)}`,
+      })
+      return
+    }
+    if (!reviewFileContent.trim()) {
+      console.warn("[handleNovelReview] 跳过：章节内容为空", reviewFilePath)
+      useWikiStore.getState().setReviewRun({
+        runId: `${Date.now()}-${Math.random()}`,
+        projectPath: project.path,
+        filePath: reviewFilePath,
+        running: false,
+        results: [],
+        dimensionResults: {},
+        dimensionThinking: {},
+        modelName: "",
+        error: "所选章节内容为空，请选择有效的章节文件。",
+      })
+      return
+    }
+    try {
+      if (dimensionKey) {
+        await startSixDimensionReviewRun({
+          fileContent: reviewFileContent,
+          projectPath: project.path,
+          selectedFile: reviewFilePath,
+          t,
+          onHistorySaved: loadReviewHistory,
+          dimensionKey,
+        })
+        return
+      }
+      await startNovelReviewRun({
         fileContent: reviewFileContent,
         projectPath: project.path,
         selectedFile: reviewFilePath,
         t,
         onHistorySaved: loadReviewHistory,
-        dimensionKey,
       })
-      return
-    }
-    await startNovelReviewRun({
-      fileContent: reviewFileContent,
-      projectPath: project.path,
-      selectedFile: reviewFilePath,
-      t,
-      onHistorySaved: loadReviewHistory,
-    })
-    /*
-    return
-    const parsed = parseFrontmatter(fileContent)
-    const meta = parsed.frontmatter ? parseChapterMeta(parsed.frontmatter as Record<string, unknown>) : null
-    const runId = `${Date.now()}-${Math.random()}`
-    setReviewRun({ runId, projectPath: project.path, filePath: selectedFile, running: true, results: [] })
-    try {
-      const results = await reviewChapter(project.path, fileContent, meta?.chapterNumber)
-      useWikiStore.getState().finishReviewRun(runId, { running: true, results, error: undefined })
-      await saveGenerationHistoryEntry(project.path, {
-        kind: "review",
-        title: meta?.chapterNumber ? t("novel.review.historyEntryTitle", { chapter: meta.chapterNumber }) : t("novel.review.historyEntryTitleNoChapter"),
-        chapterNumber: meta?.chapterNumber,
-        sourcePath: selectedFile,
-        results,
-      })
-      await loadReviewHistory()
-      if (meta?.chapterNumber) {
-        await persistRevisionFeedbackForChapter(
-          project.path,
-          meta.chapterNumber,
-          "review",
-          pickRevisionFeedbackFromReviewResults(results),
-        )
-      }
     } catch (err) {
-      console.error("审稿失败:", err)
-      useWikiStore.getState().finishReviewRun(runId, { running: false, error: t("novel.review.runFailed") })
-    } finally {
-      const current = useWikiStore.getState().reviewRun
-      if (current?.runId === runId) {
-        useWikiStore.getState().finishReviewRun(runId, { running: false, results: current.results })
-      }
+      console.error("[handleNovelReview] 审稿启动失败:", err)
+      useWikiStore.getState().setReviewRun({
+        runId: `${Date.now()}-${Math.random()}`,
+        projectPath: project.path,
+        filePath: reviewFilePath,
+        running: false,
+        results: [],
+        dimensionResults: {},
+        dimensionThinking: {},
+        modelName: "",
+        error: `审稿启动失败：${err instanceof Error ? err.message : String(err)}`,
+      })
     }
-    */
   }, [dimensionKey, fileContent, project, selectedFile, selectedReviewFilePath, t, loadReviewHistory])
 
   const handleResolve = useCallback(async (id: string, action: string) => {
@@ -774,16 +945,71 @@ export function ReviewView({
     }
   }, [project, items, resolveItem, setFileTree])
 
+  // 审稿运行中每秒刷新一次 UI，用于显示动态"已用时"
+  const [, forceTick] = useState(0)
+  useEffect(() => {
+    if (!reviewRun?.running) return
+    const id = setInterval(() => forceTick((n) => n + 1), 1000)
+    return () => clearInterval(id)
+  }, [reviewRun?.running])
+
   const pending = dimensionScoped ? [] : items.filter((i) => !i.resolved)
   const resolved = dimensionScoped ? [] : items.filter((i) => i.resolved)
   const headerCount = dimensionScoped ? novelReviewActionItems.length : pending.length
   const showReviewHistory = !dimensionScoped && reviewHistory.length > 0
   const showCognition = !dimensionScoped && novelMode && cognitionState
   const reviewThinkingContent = dimensionKey ? selectedDimensionThinking : reviewRun?.thinking
-  const reviewThinkingTitle = dimensionKey ? "六维阶段式审查" : "阶段式深度审稿"
+  const reviewThinkingTitle = dimensionKey
+    ? t("reviewCenter.dimensionThinkingTitle")
+    : t("reviewCenter.aiReviewThinkingTitle")
   const reviewButtonLabel = isReviewing
-    ? (dimensionKey ? reviewRun?.dimensionProgress || "正在审查此维度" : t("novel.review.reviewing"))
-    : (dimensionKey ? "重新审查此维度" : t("novel.review.startReview"))
+    ? (dimensionKey ? reviewRun?.dimensionProgress || t("reviewCenter.reviewingDimension") : t("novel.review.reviewing"))
+    : (dimensionKey ? t("reviewCenter.reviewDimensionAgain") : t("novel.review.startReview"))
+  // 结果区章节标题：解析当前 reviewRun 对应章节号，并按"是否含 dimensionResults"区分 AI审核 / 六维审查
+  const currentRunChapterNumber = useMemo(() => {
+    const fp = reviewRun?.filePath
+    if (!fp) return undefined
+    try {
+      return resolveReviewChapterTarget("", fp).chapterNumber
+    } catch {
+      return undefined
+    }
+  }, [reviewRun?.filePath])
+  const currentRunIsSixDimension = Boolean(reviewRun?.dimensionResults && Object.keys(reviewRun.dimensionResults).length > 0)
+  const currentRunKindLabel = currentRunIsSixDimension
+    ? t("novel.review.sixDimensionLabel")
+    : t("novel.review.aiReviewLabel")
+  const reviewResultsTitle = currentRunChapterNumber
+    ? t("novel.review.resultsTitleWithChapter", { chapter: currentRunChapterNumber, kindLabel: currentRunKindLabel })
+    : t("novel.review.resultsTitle")
+  // 结果统计：errors / warnings / infos 计数，便于完成态横幅显示
+  const reviewResultStats = useMemo(() => {
+    const items = currentRunIsSixDimension
+      ? Object.values(reviewRun?.dimensionResults ?? {})
+          .flatMap((dr) => dr?.issues ?? [])
+      : novelReviewResults
+    const errors = items.filter((i) => (i.severity ?? "medium") === "error").length
+    const warnings = items.filter((i) => (i.severity ?? "medium") === "warning").length
+    const infos = items.filter((i) => (i.severity ?? "medium") === "info").length
+    return { errors, warnings, infos, total: items.length }
+  }, [currentRunIsSixDimension, reviewRun?.dimensionResults, novelReviewResults])
+  // 审稿完成态横幅文本：基于是否报错 + 问题统计
+  const completedBannerText = reviewRun?.error
+    ? (reviewError ?? t("novel.review.runFailed"))
+    : reviewResultStats.total === 0
+      ? t("novel.review.completedSummaryAllClear")
+      : t("novel.review.completedSummary", {
+          errors: reviewResultStats.errors,
+          warnings: reviewResultStats.warnings,
+          infos: reviewResultStats.infos,
+        })
+  // 历史记录里区分 AI审核 / 六维审查的徽标：根据 dimensionResults 是否非空判定
+  const reviewAiLabel = t("novel.review.aiReviewLabel")
+  const reviewSixDimensionLabel = t("novel.review.sixDimensionLabel")
+  // 开始新一轮审核时，自动展开思考面板（避免上一轮收起后状态延续）
+  useEffect(() => {
+    if (isReviewing) setThinkingCollapsed(false)
+  }, [isReviewing])
 
   return (
     <div className="flex h-full flex-col">
@@ -797,15 +1023,33 @@ export function ReviewView({
           )}
         </h2>
         {novelMode && (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleNovelReview}
-            disabled={isReviewing || !(selectedReviewFilePath || selectedFile)}
-            className="ml-auto"
-          >
-            {reviewButtonLabel}
-          </Button>
+          isReviewing ? (
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={stopReviewRun}
+              title={t("reviewCenter.stopReview")}
+              className="ml-auto gap-1.5"
+            >
+              <Square className="h-3 w-3" />
+              {t("reviewCenter.stopReview")}
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleNovelReview}
+              disabled={!canStartReview}
+              title={
+                !hasChapter ? t("reviewCenter.chapterNotSelected")
+                : !llmUsable ? t("reviewCenter.modelNotConfigured")
+                : undefined
+              }
+              className="ml-auto"
+            >
+              {reviewButtonLabel}
+            </Button>
+          )
         )}
         {resolved.length > 0 && (
           <Button variant="ghost" size="sm" onClick={clearResolved} className="text-xs">
@@ -822,27 +1066,114 @@ export function ReviewView({
             <span>{reviewError}</span>
           </div>
         )}
-        {dimensionKey && selectedDimensionResult && (
-          <div className="m-3 rounded-md border bg-muted/30 p-3 text-sm">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium text-foreground">
-                {SIX_REVIEW_DIMENSIONS[dimensionKey].label}评分：{selectedDimensionResult.score}
-              </span>
-              <span className="rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                {selectedDimensionResult.status}
-              </span>
+        {/* 切章节提示条：审稿运行中跳到其他章节时显示，告知当前结果属于哪个章节，可点返回 */}
+        {reviewFileMismatch && selectedReviewFilePath && (
+          <div className="m-3 flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="flex-1">
+              {t("reviewCenter.chapterMismatchHint", { name: getFileName(reviewRun?.filePath || "") })}
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                if (reviewRun?.filePath) setSelectedReviewFilePath(reviewRun.filePath)
+              }}
+              className="gap-1 text-xs"
+            >
+              <ArrowLeft className="h-3 w-3" />
+              {t("reviewCenter.backToReviewChapter")}
+            </Button>
+          </div>
+        )}
+        {/* 审稿/六维审查透明化进度面板：展示模型、进度、耗时 */}
+        {isReviewing && (
+          <div className="m-3 rounded-md border bg-muted/30 p-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 mb-2">
+              <div className="flex items-center gap-1.5 text-muted-foreground">
+                <Cpu className="h-3.5 w-3.5" />
+                <span className="font-medium">{reviewRun?.modelName || "AI 模型"}</span>
+              </div>
+              {reviewRun?.startedAtMs && (
+                <div className="flex items-center gap-1.5 text-muted-foreground">
+                  <Clock className="h-3.5 w-3.5" />
+                  <span>已用时 {Math.floor((Date.now() - reviewRun.startedAtMs) / 1000)} 秒</span>
+                </div>
+              )}
             </div>
-            {selectedDimensionResult.summary && (
-              <p className="mt-2 text-xs leading-5 text-muted-foreground">{selectedDimensionResult.summary}</p>
+            {/* 常规审稿阶段进度 */}
+            {!dimensionKey && reviewRun?.currentStageIndex !== undefined && reviewRun.currentStageIndex >= 0 && (
+              <div className="flex items-center gap-2">
+                <div className="flex-1">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-muted-foreground">
+                      第 {reviewRun.currentStageIndex + 1}/4 阶段：{reviewRun.currentStageTitle || ""}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                    <div
+                      className="h-full bg-primary transition-all duration-500"
+                      style={{ width: `${((reviewRun.currentStageIndex + 1) / 4) * 100}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+            {/* 六维审查进度提示 */}
+            {dimensionKey && (
+              <div className="flex items-center gap-2 text-primary font-medium">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{reviewRun?.dimensionProgress || `正在进行“${title || dimensionKey}”深度专业审查...`}</span>
+              </div>
             )}
           </div>
         )}
-        {isReviewing && reviewThinkingContent && (
+        {/* 审稿状态横幅：审核完成/停止后明确展示状态，避免用户看不出当前是已完成还是未完成 */}
+        {!isReviewing && reviewRun && (
+          <div className={`mx-3 mt-2 mb-1 flex items-center gap-2 rounded-md border p-2 text-xs font-medium ${
+            reviewRun?.error
+              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              : reviewResultStats.errors > 0
+                ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300"
+                : reviewResultStats.warnings > 0
+                  ? "border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                  : "border-green-300 bg-green-50 text-green-700 dark:border-green-800 dark:bg-green-950/50 dark:text-green-300"
+          }`}>
+            {reviewRun?.error ? (
+              <XCircle className="h-3.5 w-3.5 shrink-0" />
+            ) : reviewResultStats.errors > 0 ? (
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span className="flex-1">{completedBannerText}</span>
+            {reviewRun?.error && reviewError && !isReviewing && (
+              <span className="text-muted-foreground">· {reviewError}</span>
+            )}
+          </div>
+        )}
+        {dimensionKey && selectedDimensionResult && (
+          <DimensionScoreCard dimensionKey={dimensionKey} result={selectedDimensionResult} />
+        )}
+        {reviewThinkingContent && (
           <div className="m-3 rounded-md border bg-muted/40 p-3 text-xs">
-            <div className="mb-2 font-medium text-foreground">{reviewThinkingTitle}</div>
-            <pre className="max-h-52 whitespace-pre-wrap overflow-auto text-muted-foreground">
-              {reviewThinkingContent}
-            </pre>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-medium text-foreground">{reviewThinkingTitle}</span>
+              {!isReviewing && (
+                <button
+                  type="button"
+                  className="text-[10px] text-muted-foreground hover:text-primary"
+                  onClick={() => setThinkingCollapsed(!thinkingCollapsed)}
+                >
+                  {thinkingCollapsed ? "▼ 展开" : "▲ 收起"}
+                </button>
+              )}
+            </div>
+            {!thinkingCollapsed && (
+              <pre className="max-h-52 whitespace-pre-wrap overflow-auto text-muted-foreground">
+                {reviewThinkingContent}
+              </pre>
+            )}
           </div>
         )}
         {pending.length === 0 && resolved.length === 0 && novelReviewActionItems.length === 0 && !showReviewHistory ? (
@@ -877,7 +1208,7 @@ export function ReviewView({
               <div className={dimensionScoped ? "space-y-2" : "mt-4 space-y-2"}>
                 {!dimensionScoped && (
                   <h3 className="text-xs font-semibold text-muted-foreground">
-                    {t("novel.review.resultsTitle")}
+                    {reviewResultsTitle}
                   </h3>
                 )}
                 {novelReviewActionItems.map((item) => {
@@ -924,8 +1255,25 @@ export function ReviewView({
                 </h3>
                 {reviewHistory.map((entry) => {
                   const entryResults = entry.results as NovelReviewResult[]
-                  const errors = entryResults.filter((result) => result.severity === "error").length
-                  const warnings = entryResults.filter((result) => result.severity === "warning").length
+                  // 六维审查历史用 dimensionResults 字段，results 留空
+                  // 合并所有维度的 issues 为统一的展示列表
+                  const entryDimensionResults = entry.dimensionResults as
+                    | Record<string, { issues?: { severity?: string; message?: string; type?: string; suggestion?: string }[] }>
+                    | undefined
+                  const allDimensionIssues: NovelReviewResult[] = entryDimensionResults
+                    ? Object.values(entryDimensionResults).flatMap((dr) => (dr.issues ?? []).map((issue) => ({
+                        severity: (issue.severity ?? "medium") as "error" | "warning" | "info",
+                        message: issue.message ?? "",
+                        type: issue.type ?? "general",
+                        suggestion: issue.suggestion ?? "",
+                        evidence: issue.message ?? "",
+                        relatedMemory: "",
+                      })))
+                    : []
+                  const allResults: NovelReviewResult[] = [...entryResults, ...allDimensionIssues]
+                  const errors = allResults.filter((r) => r.severity === "error").length
+                  const warnings = allResults.filter((r) => r.severity === "warning").length
+                  const dimensionCount = entryDimensionResults ? Object.keys(entryDimensionResults).length : 0
                   const expanded = expandedHistoryId === entry.id
                   return (
                     <div key={entry.id} className="rounded-md border p-2 text-xs">
@@ -936,7 +1284,12 @@ export function ReviewView({
                           onClick={() => setExpandedHistoryId(expanded ? null : entry.id)}
                         >
                           <span className="block truncate">{entry.title}</span>
-                          <span className="text-muted-foreground">{entry.createdAt.slice(0, 10)} · {t("novel.review.historySummary", { errors, warnings })}</span>
+                          <span className="text-muted-foreground">
+                            {entry.createdAt.slice(0, 10)}
+                            {dimensionCount > 0 ? ` · ${reviewSixDimensionLabel}` : ` · ${reviewAiLabel}`}
+                            {errors > 0 && ` · 阻塞 ${errors}`}
+                            {warnings > 0 && ` · 警告 ${warnings}`}
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -948,9 +1301,9 @@ export function ReviewView({
                       </div>
                       {expanded && (
                         <div className="mt-2 space-y-1 border-t pt-2">
-                          {entryResults.length === 0 ? (
+                          {allResults.length === 0 ? (
                             <p className="text-muted-foreground">{t("novel.history.emptyResult")}</p>
-                          ) : entryResults.map((result, index) => (
+                          ) : allResults.map((result, index) => (
                             <div key={`${entry.id}-${index}`} className="rounded bg-muted/50 p-2">
                               <div className="font-medium">{i18n.exists(`review.results.dimension.${result.type}`) ? i18n.t(`review.results.dimension.${result.type}`) : result.type}</div>
                               <div className="text-muted-foreground">{result.message}</div>

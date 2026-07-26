@@ -158,6 +158,18 @@ async function refreshAfterFileChanges(project: WikiProject, relativePaths: stri
   const selectedRel = selected.startsWith(`${pp}/`) ? selected.slice(pp.length + 1) : selected
   if (!relativePaths.includes(selectedRel)) return
 
+  // 如果用户当前正在编辑器中输入，跳过对当前活跃文件的自动重载，以防光标跳转或竞态冲突丢字
+  if (typeof document !== "undefined" && document.activeElement) {
+    const activeEl = document.activeElement
+    const isEditing = activeEl.tagName === "TEXTAREA" || 
+                     activeEl.getAttribute("contenteditable") === "true" ||
+                     activeEl.closest(".milkdown") ||
+                     activeEl.closest(".immersive-scroll-container")
+    if (isEditing) {
+      return
+    }
+  }
+
   try {
     const content = await readFile(selected)
     useWikiStore.getState().setFileContent(content)

@@ -37,7 +37,9 @@ const NOVEL_LINT_DIMENSIONS = [
 ]
 
 export function buildNovelLintPrompt(pack: ContextPack, chapterContent: string): string {
-  return `${contextPackToPrompt(pack)}
+  const novelConfig = useWikiStore.getState().novelConfig
+  const contextBudget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
+  return `${contextPackToPrompt(pack, contextBudget)}
 
 ${i18n.t("novel.lint.lintInstruction", { defaultValue: "请对以下章节进行连贯性检查，逐一核对以下维度：" })}
 ${NOVEL_LINT_DIMENSIONS.map((key, i) => `${i + 1}. ${key}`).join("\n")}

@@ -288,7 +288,8 @@ export function shouldUseHttpStreamFetch(url: string, init?: RequestInit): boole
     // Only route chat completions through the HTTP/1.1 stream client.
     // Embedding / model-list / rerank endpoints use the same host but
     // are NOT SSE streams — the custom client would mishandle them.
-    return host === "integrate.api.nvidia.com" && path.endsWith("/chat/completions")
+    const isNvidiaHost = host === "integrate.api.nvidia.com" || host === "build.nvidia.com" || host === "api.nvidia.com"
+    return isNvidiaHost && path.endsWith("/chat/completions")
   } catch {
     return false
   }

@@ -35,12 +35,16 @@ export interface DimensionReviewResult {
 
 export interface DimensionReviewCallbacks {
   onThinking?: (dimensionKey: SixReviewDimensionKey, thinking: string) => void
+  /** 外部停止信号（用户点击"停止"时传入），让正在跑的 streamChat 能被中止 */
+  signal?: AbortSignal
 }
 
 export interface SixDimensionReviewCallbacks {
   onDimensionProgress?: (dimensionKey: SixReviewDimensionKey, progress: string) => void
   onDimensionThinking?: (dimensionKey: SixReviewDimensionKey, thinking: string) => void
   onDimensionResult?: (dimensionKey: SixReviewDimensionKey, result: DimensionReviewResult) => void
+  /** 外部停止信号 */
+  signal?: AbortSignal
 }
 
 export const SIX_REVIEW_DIMENSION_ORDER: SixReviewDimensionKey[] = [
@@ -102,7 +106,9 @@ export function buildDimensionReviewPrompt(
   chapterContent: string,
   dimension: SixReviewDimensionDefinition,
 ): string {
-  return `${contextPackToPrompt(pack)}
+  const novelConfig = useWikiStore.getState().novelConfig
+  const contextBudget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
+  return `${contextPackToPrompt(pack, contextBudget)}
 
 六维独立审查维度：${dimension.label}
 审查目标：${dimension.objective}
@@ -164,13 +170,25 @@ export async function reviewChapterDimension({
   const finalPrompt = [
     analysisPrompt,
     "",
-    "阶段分析结果：",
+    "=== 阶段分析结果（仅供参考，不是你的任务产出，只是上一阶段的思考） ===",
     analysis,
+    "=== 阶段分析结束 ===",
     "",
-    "最终 JSON：",
-    "只输出最终 JSON 对象，不要输出解释、标题或 markdown。",
+    "本轮最终输出要求：",
+    "你的任务是产出**最终 JSON 评估结果**。请忽略上面的阶段分析，直接从下面开始输出 JSON。",
+    "",
+    "【硬性要求】",
+    "1. 必须只输出一个合法 JSON 对象，不要输出 markdown 代码块（不要 ```json）、不要输出任何解释文字、不要输出标题、不要分点叙述、不要复述阶段分析。",
+    "2. JSON 必须以 `{` 开头，并以 `}` 结尾，中间不能出现 `markdown`、`分析`、`阶段` 等非 JSON 文字。",
+    "3. JSON 中所有字符串值都必须用双引号包裹，字符串内如需出现双引号请用 `\\\"` 转义。",
+    "4. 严禁输出 `**已核对依据：**`、`**爽点预期识别：**`、`阶段分析：` 这类 markdown 小标题——这是上一阶段的内容，你这一段只能产出 JSON。",
+    "5. JSON 结构必须严格遵循如下模板：",
+    `{ "score": 0, "status": "error|high|medium|low|pass", "summary": "本维度审查摘要", "issues": [ { "severity": "error|warning|info", "type": "${dimension.key}", "message": "问题描述", "evidence": "正文片段", "relatedMemory": "相关大纲、记忆或设定", "suggestion": "修改建议", "impact": "对本维度的影响", "rewriteTarget": "建议 AI 修改时定位的原文片段" } ] }`,
+    "6. 第一行第一个字符必须是 `{`，最后一个字符必须是 `}`，二者之间只能是合法 JSON。",
+    "",
+    "现在直接输出 JSON（不要写任何引言）：",
   ].join("\n")
-  const finalText = await runDimensionStage(llmConfig, dimension, finalPrompt, callbacks)
+  const finalText = await runDimensionStage(llmConfig, dimension, finalPrompt, callbacks, 0, true)
   return parseDimensionReviewResult(dimension, finalText, analysis)
 }
 
@@ -187,21 +205,38 @@ export async function runSixDimensionReview({
   dimensionKeys?: SixReviewDimensionKey[]
   callbacks?: SixDimensionReviewCallbacks
 }): Promise<Partial<Record<SixReviewDimensionKey, DimensionReviewResult>>> {
-  const llmConfig = resolveNovelModel(
-    useWikiStore.getState().llmConfig,
-    useWikiStore.getState().novelConfig,
-    "review",
-  )
-  if (!hasUsableLlm(llmConfig) || !useWikiStore.getState().novelMode) return {}
+  const state = useWikiStore.getState()
+  const llmConfig = resolveNovelModel(state.llmConfig, state.novelConfig, "review")
+  // 把不可用的根因显式抛出，避免外层 finally 静默结束造成"秒停"假象
+  if (!state.novelMode) {
+    throw new Error("未启用小说模式，无法进行六维审查")
+  }
+  if (!hasUsableLlm(llmConfig)) {
+    throw new Error("审稿模型未配置或不可用（请在设置中检查审稿专用模型）")
+  }
 
-  const contextPack = await buildContextPack(
-    projectPath,
-    `六维审查第${chapterNumber || "?"}章`,
-    chapterNumber,
-  )
+  const externalSignal = callbacks.signal
+  if (externalSignal?.aborted) throw new Error("已停止生成")
+
+  let contextPack: ContextPack
+  try {
+    contextPack = await buildContextPack(
+      projectPath,
+      `六维审查第${chapterNumber || "?"}章`,
+      chapterNumber,
+    )
+  } catch (err) {
+    // 不再静默 return {}，否则外层 finally 会无 error 直接结束，UI 显示为"秒停"
+    const reason = err instanceof Error ? err.message : String(err)
+    throw new Error(`构建上下文失败，无法进行六维审查：${reason}`)
+  }
+
+  if (externalSignal?.aborted) throw new Error("已停止生成")
 
   const results: Partial<Record<SixReviewDimensionKey, DimensionReviewResult>> = {}
   for (const key of dimensionKeys ?? SIX_REVIEW_DIMENSION_ORDER) {
+    // 用户点击停止时立即跳出循环
+    if (externalSignal?.aborted) throw new Error("已停止生成")
     const dimension = SIX_REVIEW_DIMENSIONS[key]
     callbacks.onDimensionProgress?.(key, `${dimension.label}：正在开始专业审查`)
     try {
@@ -214,11 +249,16 @@ export async function runSixDimensionReview({
           onThinking: (dimensionKey, thinking) => {
             callbacks.onDimensionThinking?.(dimensionKey, thinking)
           },
+          signal: externalSignal,
         },
       })
       results[key] = result
       callbacks.onDimensionResult?.(key, result)
     } catch (error) {
+      // 用户主动停止时直接抛出，不兜底
+      if (externalSignal?.aborted || (error instanceof Error && error.message === "已停止生成")) {
+        throw error
+      }
       const result = buildFailedDimensionResult(dimension, error)
       results[key] = result
       callbacks.onDimensionThinking?.(key, result.thinking)
@@ -233,9 +273,18 @@ async function runDimensionStage(
   dimension: SixReviewDimensionDefinition,
   userPrompt: string,
   callbacks: DimensionReviewCallbacks,
+  retryCount = 0,
+  jsonMode = false,
 ): Promise<string> {
+  const externalSignal = callbacks.signal
+  if (externalSignal?.aborted) throw new Error("已停止生成")
+
+  const systemContent = jsonMode
+    ? `你是专业网文审稿编辑，当前只负责"${dimension.label}"这一项审查。输出必须使用中文。本轮你必须**只输出一个完整、合法的 JSON 对象**，绝对不允许输出：markdown 代码块、`+"` ``` `"+`、`+"``阶段分析：`"+`、`+"`**xxx：**`"+` 这类小标题、任何前言、任何后记、任何分析叙述。JSON 必须以 \`{\` 开头并以 \`}\` 结尾，两者之间只能是合法 JSON。即使你之前看到了"阶段分析结果"这样的输入内容，那也是上一阶段的产物，你这一段要立即丢弃任何延续它的冲动，直接从 \`{\` 开始产出最终 JSON。`
+    : `你是专业网文审稿编辑，当前只负责"${dimension.label}"这一项审查。输出必须使用中文。`
+
   const messages: ChatMessage[] = [
-    { role: "system", content: `你是专业网文审稿编辑，当前只负责“${dimension.label}”这一项审查。输出必须使用中文。` },
+    { role: "system", content: systemContent },
     { role: "user", content: userPrompt },
   ]
   let result = ""
@@ -250,14 +299,53 @@ async function runDimensionStage(
     },
   }
 
-  await streamChat(
-    llmConfig,
-    messages,
-    streamCallbacks,
-    AbortSignal.timeout(120000),
-    { reasoning: { mode: "high" } },
-  )
+  // 2 分钟超时 + 外部停止信号组合
+  const timeoutController = new AbortController()
+  const timeoutId = setTimeout(() => timeoutController.abort(), 120000)
+  const combinedSignal = externalSignal
+    ? combineDimensionSignals(externalSignal, timeoutController.signal)
+    : timeoutController.signal
+
+  try {
+    await streamChat(
+      llmConfig,
+      messages,
+      streamCallbacks,
+      combinedSignal,
+      // JSON 阶段强制关闭 reasoning，让模型把 token 全部花在输出 JSON 上，
+      // 避免 reasoning 占用全部预算导致最后没输出 JSON
+      // 同时提高 max_tokens 到 8192，避免完整 JSON（含 issues 数组）被截断
+      jsonMode ? { reasoning: { mode: "off" }, max_tokens: 8192 } : { reasoning: { mode: "high" } },
+    )
+    clearTimeout(timeoutId)
+  } catch (err) {
+    clearTimeout(timeoutId)
+    if (externalSignal?.aborted) throw new Error("已停止生成")
+    if (retryCount < 2) {
+      console.warn(`[Dimension Review] ${dimension.key} failed, retrying (${retryCount + 1}/2)...`)
+      callbacks.onThinking?.(dimension.key, formatDimensionThinking(dimension, "网络波动，正在重试..."))
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      return runDimensionStage(llmConfig, dimension, userPrompt, callbacks, retryCount + 1, jsonMode)
+    }
+    throw err
+  }
+
+  if (externalSignal?.aborted) throw new Error("已停止生成")
   return result.trim()
+}
+
+/** 组合两个 AbortSignal，任一被中止时都会中止组合信号 */
+function combineDimensionSignals(signalA: AbortSignal, signalB: AbortSignal): AbortSignal {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  for (const signal of [signalA, signalB]) {
+    if (signal.aborted) {
+      controller.abort()
+      return controller.signal
+    }
+    signal.addEventListener("abort", abort, { once: true })
+  }
+  return controller.signal
 }
 
 function parseDimensionReviewResult(
@@ -265,19 +353,299 @@ function parseDimensionReviewResult(
   finalText: string,
   thinking: string,
 ): DimensionReviewResult {
-  const jsonMatch = finalText.match(/\{[\s\S]*\}/)
-  if (!jsonMatch) throw new Error(`${dimension.label}审查没有返回 JSON`)
+  const cleaned = finalText.trim()
+  // 去除所有 markdown 代码块标记（模型可能输出 ```json ... ``` 包裹 JSON，也可能输出多段代码块）
+  const stripped = cleaned
+    .replace(/```[a-zA-Z]*\s*\n?/gi, "")
+    .replace(/\n?```/gi, "")
+    .trim()
 
-  const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>
-  const issues = Array.isArray(parsed.issues) ? parsed.issues : []
+  let parsed: Record<string, unknown> | null = null
+
+  // 第 0 次尝试：直接整体解析（模型有时真的就老老实实返回了纯 JSON）
+  try {
+    parsed = JSON.parse(stripped) as Record<string, unknown>
+  } catch {}
+
+  // 第 1 次尝试：用平衡花括号提取最外层 JSON 对象
+  if (!parsed) {
+    const rawJsonStr = extractBalancedJsonObject(stripped) ?? stripped
+    if (rawJsonStr !== stripped) {
+      try {
+        parsed = JSON.parse(rawJsonStr) as Record<string, unknown>
+      } catch {}
+    }
+  }
+
+  // 第 2 次尝试：宽容自动修补（容错末尾逗号、单引号、未引号键名等）
+  if (!parsed) {
+    try {
+      const fixed = repairJsonString(stripped)
+      parsed = JSON.parse(fixed) as Record<string, unknown>
+    } catch {}
+  }
+
+  // 第 3 次尝试：先用平衡花括号提取，再修补
+  if (!parsed) {
+    const rawJsonStr = extractBalancedJsonObject(stripped)
+    if (rawJsonStr) {
+      try {
+        const fixed = repairJsonString(rawJsonStr)
+        parsed = JSON.parse(fixed) as Record<string, unknown>
+      } catch {}
+    }
+  }
+
+  // 第 4 次尝试：尝试修复"字符串内未转义双引号"这种最棘手的畸形
+  if (!parsed) {
+    const recovered = recoverUnescapedQuotesJson(stripped)
+    if (recovered) {
+      try {
+        parsed = JSON.parse(recovered) as Record<string, unknown>
+      } catch {}
+    }
+  }
+
+  // 第 5 次尝试：再用宽松正则兜底
+  if (!parsed) {
+    const fallbackMatch = stripped.match(/\{[\s\S]*\}/)
+    if (fallbackMatch) {
+      try {
+        const fixed = repairJsonString(fallbackMatch[0])
+        parsed = JSON.parse(fixed) as Record<string, unknown>
+      } catch {}
+    }
+  }
+
+  // 第 6 次尝试：截断 JSON 兜底——模型因 max_tokens 限制导致 JSON 未写完就被截断。
+  // 这种情况 finalText 末尾不是 } 也不是 ]，而是被切在某个对象字段中间。
+  // 策略：从后往前找到最后一个完整的键值对（以 `,` 或 `:` 结尾也算半截），
+  // 截断位置若是字符串/键未闭合则补 `,`，再按当前栈状态补齐 } 与 ]。
+  if (!parsed) {
+    const recovered = recoverTruncatedJson(stripped)
+    if (recovered) {
+      try {
+        parsed = JSON.parse(recovered) as Record<string, unknown>
+      } catch {}
+    }
+  }
+
+  // 所有尝试均失败：降级为带 warning 的占位结果，同时把模型实际输出写入控制台便于排查
+  if (!parsed) {
+    console.warn(`[DimensionReview] ${dimension.key} 无法解析模型输出为 JSON。原始 finalText 长度=${finalText.length}，前 500 字符：\n`, finalText.slice(0, 500))
+    return {
+      dimensionKey: dimension.key,
+      score: 60,
+      status: "medium",
+      summary: `模型未返回标准 JSON，原始内容摘要：${finalText.slice(0, 300)}`,
+      thinking: formatDimensionThinking(dimension, thinking + "\n\n### 原始输出\n" + finalText),
+      issues: [{
+        severity: "warning",
+        type: dimension.key,
+        dimensionKey: dimension.key,
+        message: "模型输出格式未能被严格解析为结构化数据，请参考思考过程。",
+        evidence: "",
+        relatedMemory: "",
+        suggestion: "建议尝试更换模型或重新审查；如持续失败，可在开发者工具控制台查看模型原始输出。",
+        impact: "部分结构化指标可能不够精确。",
+        rewriteTarget: "",
+      }],
+    }
+  }
+
+  const issues = Array.isArray(parsed.issues) ? (parsed.issues as Record<string, unknown>[]) : []
   return {
     dimensionKey: dimension.key,
     score: normalizeScore(parsed.score),
     status: validateStatus(parsed.status, issues.length),
-    summary: String(parsed.summary || ""),
+    summary: String(parsed.summary || "审查完成"),
     thinking: formatDimensionThinking(dimension, thinking),
-    issues: issues.map((item) => normalizeIssue(dimension.key, item as Record<string, unknown>)),
+    issues: issues.map((item) => normalizeIssue(dimension.key, item)),
   }
+}
+
+/**
+ * 用括号栈匹配首位最外层平衡的 JSON 对象片段。
+ * 能在模型输出 "...说明文字... { ...json... } 后续说明" 时，精准取出中间 JSON。
+ */
+function extractBalancedJsonObject(text: string): string | null {
+  const start = text.indexOf("{")
+  if (start === -1) return null
+  let depth = 0
+  let inString = false
+  let escape = false
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inString) {
+      if (escape) {
+        escape = false
+      } else if (ch === "\\") {
+        escape = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === "{") {
+      depth += 1
+    } else if (ch === "}") {
+      depth -= 1
+      if (depth === 0) {
+        return text.slice(start, i + 1)
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * 修复模型最棘手的畸形：JSON 字符串值里写了未转义的双引号。
+ * 例如："evidence": "他说"你过来"。
+ * 思路：把字符串值里所有未成对出现的 " 转义为 \"。
+ * 实现采用状态机：跟踪是否处于字符串内、字符串内是否刚被转义。
+ */
+function recoverUnescapedQuotesJson(raw: string): string | null {
+  // 仅当输入确实是 JSON 对象开头才尝试
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith("{")) return null
+  let out = ""
+  let inString = false
+  let escape = false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (!inString) {
+      out += ch
+      if (ch === '"') inString = true
+      continue
+    }
+    // 在字符串内
+    if (escape) {
+      out += ch
+      escape = false
+      continue
+    }
+    if (ch === "\\") {
+      out += ch
+      escape = true
+      continue
+    }
+    if (ch === '"') {
+      // 判断这个 " 是字符串结束符还是字符串内部的未转义双引号。
+      // 规则：如果后面紧跟的是 : , } ] 之一的字符（可前置空白），认为是结束符；否则视为内部畸形双引号，转义之。
+      let j = i + 1
+      while (j < trimmed.length && /\s/.test(trimmed[j])) j += 1
+      const next = trimmed[j]
+      if (next === ":" || next === "," || next === "}" || next === "]" || next === undefined) {
+        out += ch
+        inString = false
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 截断 JSON 兜底器。当模型因 max_tokens 限制导致 JSON 未写完就被截断时，
+ * 通过状态机扫描栈，自动补齐未闭合的 } 与 ]，并尽量修复半截字段。
+ */
+function recoverTruncatedJson(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith("{")) return null
+
+  // 简化栈扫描：跟踪是否在字符串内、对象栈与数组栈
+  let inString = false
+  let escape = false
+  const stack: ("{" | "[")[] = []
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (inString) {
+      if (escape) escape = false
+      else if (ch === "\\") escape = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === "{") stack.push("{")
+    else if (ch === "[") stack.push("[")
+    else if (ch === "}" || ch === "]") stack.pop()
+  }
+
+  // 若扫描后栈为空，说明本就没被截断，跳过此兜底
+  if (stack.length === 0) return null
+
+  // 检查末尾是否停在字符串中间或字段半截状态
+  let repaired = trimmed
+
+  // 1) 若末尾在字符串中间，闭合字符串
+  if (inString) {
+    repaired += '"'
+  }
+
+  // 2) 检查末尾是不是停在 "key": value 的字段半截上
+  //    例如 `"evidence": "正文片段` 或 `"evidence":` 或 `"evid`
+  //    - 若以 `:` 结尾，补一个占位值
+  //    - 若末尾键独立无 `:`，直接当作没写这个字段，删除末尾的逗号或键
+  //    - 若停在 value 中间，已经处理过字符串情况；其他原值先不动
+
+  // 去除末尾不完整的 token：去掉末尾的悬挂 `,` 与空白
+  repaired = repaired.replace(/,\s*$/, "")
+
+  // 3) 按栈逆序补齐 } 和 ]
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    repaired += stack[i] === "{" ? "}" : "]"
+  }
+
+  // 4) 删除可能因闭合产生的新悬挂逗号
+  repaired = repaired.replace(/,\s*([}\]])/g, "$1")
+
+  return repaired
+}
+
+/**
+ * 容忍模型常见不规范 JSON 写法，尝试修补为可解析 JSON。
+ * 涵盖：末尾悬挂逗号、单引号→双引号、未加引号的键名、行内注释、键值之间多余字符等。
+ */
+function repairJsonString(raw: string): string {
+  let s = raw
+
+  // 去除 // 单行注释与 /* */ 块注释
+  s = s.replace(/\/\/[^\n\r]*/g, "")
+  s = s.replace(/\/\*[\s\S]*?\*\//g, "")
+
+  // 去除字符串字面量以外的单引号，统一为双引号
+  // 先把合法双引号字符串保护起来，避免误伤
+  const placeholders: string[] = []
+  s = s.replace(/"(?:\\.|[^"\\])*"/g, (m) => {
+    placeholders.push(m)
+    return `\u0000${placeholders.length - 1}\u0000`
+  })
+
+  // 单引号字符串 → 双引号字符串
+  s = s.replace(/'(?:\\.|[^'\\])*'/g, (m) => {
+    const inner = m.slice(1, -1).replace(/"/g, '\\"')
+    return `"${inner}"`
+  })
+
+  // 未加引号的键名 → "key":
+  s = s.replace(/([{,]\s*)([a-zA-Z_$][a-zA-Z0-9_$]*)(\s*:)/g, '$1"$2"$3')
+
+  // 去除键值对之间的多余字符（例如 : 和值之间出现多个冒号）
+  s = s.replace(/:\s*:/g, ":")
+
+  // 去除对象/数组末尾的悬挂逗号
+  s = s.replace(/,\s*([}\]])/g, "$1")
+
+  // 还原被保护的双引号字符串
+  s = s.replace(/\u0000(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)])
+
+  return s
 }
 
 function normalizeIssue(dimensionKey: SixReviewDimensionKey, item: Record<string, unknown>): DimensionReviewIssue {

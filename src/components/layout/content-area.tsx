@@ -43,6 +43,11 @@ const ReviewCenterView = lazy(async () => {
   return { default: mod.ReviewCenterView }
 })
 
+const MaterialImportView = lazy(async () => {
+  const mod = await import("@/components/novel/material-import-view")
+  return { default: mod.MaterialImportView }
+})
+
 function LoadingView() {
   return (
     <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
@@ -103,6 +108,13 @@ export function ContentArea() {
         content = (
           <Suspense fallback={<LoadingView />}>
             <ReviewCenterView />
+          </Suspense>
+        )
+        break
+      case "materialImport":
+        content = (
+          <Suspense fallback={<LoadingView />}>
+            <MaterialImportView />
           </Suspense>
         )
         break

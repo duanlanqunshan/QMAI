@@ -47,7 +47,40 @@ function ReviewStartButton() {
   const canReview = Boolean(project?.path && selectedReviewFilePath) && !isReviewing
 
   const handleStartReview = useCallback(() => {
-    if (!project?.path || !selectedReviewFilePath || isReviewing) return
+    if (!project?.path) {
+      console.warn("[ReviewStartButton] 跳过：project.path 未就绪")
+      useWikiStore.getState().setReviewRun({
+        runId: `${Date.now()}-${Math.random()}`,
+        projectPath: "",
+        filePath: "",
+        running: false,
+        results: [],
+        dimensionResults: {},
+        dimensionThinking: {},
+        modelName: "",
+        error: "请先在左侧选择项目目录。",
+      })
+      return
+    }
+    if (!selectedReviewFilePath) {
+      console.warn("[ReviewStartButton] 跳过：selectedReviewFilePath 未就绪")
+      useWikiStore.getState().setReviewRun({
+        runId: `${Date.now()}-${Math.random()}`,
+        projectPath: project.path,
+        filePath: "",
+        running: false,
+        results: [],
+        dimensionResults: {},
+        dimensionThinking: {},
+        modelName: "",
+        error: "请先选择审查章节。",
+      })
+      return
+    }
+    if (isReviewing) {
+      console.warn("[ReviewStartButton] 跳过：审查正在运行中")
+      return
+    }
     void readFile(selectedReviewFilePath)
       .then((content) => startSixDimensionReviewRun({
         fileContent: content,
@@ -56,7 +89,18 @@ function ReviewStartButton() {
         t,
       }))
       .catch((error) => {
-        console.error("[ReviewCenterView] 读取审查章节失败:", error)
+        console.error("[ReviewStartButton] 读取审查章节失败:", error)
+        useWikiStore.getState().setReviewRun({
+          runId: `${Date.now()}-${Math.random()}`,
+          projectPath: project.path,
+          filePath: selectedReviewFilePath,
+          running: false,
+          results: [],
+          dimensionResults: {},
+          dimensionThinking: {},
+          modelName: "",
+          error: `读取章节失败：${error instanceof Error ? error.message : String(error)}`,
+        })
       })
   }, [isReviewing, project?.path, selectedReviewFilePath, t])
 

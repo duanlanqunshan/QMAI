@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react"
+import { useState, useCallback, useEffect, useRef } from "react"
 import { FileText, Plus } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
@@ -8,8 +8,8 @@ import { Label } from "@/components/ui/label"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { OutlineChatPanel } from "@/components/sources/outline-chat-panel"
 import { useWikiStore } from "@/stores/wiki-store"
-import { useChatStore, chatMessagesToLLM } from "@/stores/chat-store"
-import { streamChat } from "@/lib/llm-client"
+import { useOutlineChatStore } from "@/stores/outline-chat-store"
+import { streamChat, type ChatMessage } from "@/lib/llm-client"
 import { readSelectedChapterNumberForFile } from "@/lib/novel/chapter-utils"
 import { listDirectory, readFile } from "@/commands/fs"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
@@ -60,29 +60,20 @@ async function readOutlineFolderContent(projectPath: string, folderNames: string
   return ""
 }
 
-async function loadComposerAutoContext(projectPath: string, chapterNumber?: number): Promise<{
-  chapterOutline: string
-  includeElements: string
-}> {
-  const chapterOutline = chapterNumber ? await readChapterOutlineContent(projectPath, chapterNumber) : ""
-  const blocks = await Promise.all([
-    readOutlineFolderContent(projectPath, ["人物小传"]),
-    readOutlineFolderContent(projectPath, ["组织势力设定", "势力设定"]),
-    readOutlineFolderContent(projectPath, ["金手指与能力体系", "能力体系"]),
-    readOutlineFolderContent(projectPath, ["伏笔计划"]),
-    readOutlineFolderContent(projectPath, ["地点设定"]),
-  ])
 
-  return {
-    chapterOutline,
-    includeElements: blocks.filter(Boolean).join("\n\n---\n\n"),
-  }
-}
 
 export function WritingGuidePanel() {
   const project = useWikiStore((s) => s.project)
   const selectedFile = useWikiStore((s) => s.selectedFile)
   const llmConfig = useWikiStore((s) => s.llmConfig)
+  const outlineActiveConversationId = useOutlineChatStore((s) => s.activeConversationId)
+  const outlineCreateConversation = useOutlineChatStore((s) => s.createConversation)
+  const outlineSetActiveConversation = useOutlineChatStore((s) => s.setActiveConversation)
+  const outlineAddMessage = useOutlineChatStore((s) => s.addMessage)
+  const outlineReplaceLastAssistant = useOutlineChatStore((s) => s.replaceLastAssistant)
+  const outlineRemoveLastMessage = useOutlineChatStore((s) => s.removeLastMessage)
+  const outlineSetStreamingContent = useOutlineChatStore((s) => s.setStreamingContent)
+  const outlineSetIsStreaming = useOutlineChatStore((s) => s.setIsStreaming)
 
   const [showChapterComposer, setShowChapterComposer] = useState(false)
   const [composerChapterNumber, setComposerChapterNumber] = useState("")
@@ -93,7 +84,34 @@ export function WritingGuidePanel() {
   const [composerExcludeElements, setComposerExcludeElements] = useState("")
   const [composerStyleReq, setComposerStyleReq] = useState("")
   const [composerOutline, setComposerOutline] = useState("")
+  const [composerModificationReq, setComposerModificationReq] = useState("")
   const [composerAutoLoaded, setComposerAutoLoaded] = useState("")
+  const [composerCharacterSetting, setComposerCharacterSetting] = useState("")
+  const [composerOrgSetting, setComposerOrgSetting] = useState("")
+  const [composerPowerSetting, setComposerPowerSetting] = useState("")
+  const [composerForeshadowSetting, setComposerForeshadowSetting] = useState("")
+  const [composerLocationSetting, setComposerLocationSetting] = useState("")
+  const [composerProgress, setComposerProgress] = useState<string[]>([])
+  const [composerContextPreview, setComposerContextPreview] = useState<string[]>([])
+  const [composerPromptPreview, setComposerPromptPreview] = useState("")
+  const [composerSending, setComposerSending] = useState(false)
+  const lastAutoLoadedChapterRef = useRef<number | null>(null)
+
+  const loadChapterOutlineIntoComposer = useCallback(async (chapterNumber?: number) => {
+    if (!project || !chapterNumber || chapterNumber <= 0) {
+      setComposerOutline("")
+      lastAutoLoadedChapterRef.current = null
+      return
+    }
+    try {
+      const chapterOutline = await readChapterOutlineContent(project.path, chapterNumber)
+      setComposerOutline(chapterOutline.trim())
+      lastAutoLoadedChapterRef.current = chapterNumber
+    } catch {
+      setComposerOutline("")
+      lastAutoLoadedChapterRef.current = null
+    }
+  }, [project])
 
   const handleOpenChapterComposer = useCallback(async () => {
     let detectedChapterNumber: number | undefined
@@ -105,7 +123,17 @@ export function WritingGuidePanel() {
     setComposerExcludeElements("")
     setComposerStyleReq("")
     setComposerOutline("")
+    setComposerModificationReq("")
     setComposerAutoLoaded("")
+    setComposerCharacterSetting("")
+    setComposerOrgSetting("")
+    setComposerPowerSetting("")
+    setComposerForeshadowSetting("")
+    setComposerLocationSetting("")
+    setComposerProgress([])
+    setComposerContextPreview([])
+    setComposerPromptPreview("")
+    setComposerSending(false)
     if (selectedFile) {
       try {
         const outNum = await readSelectedChapterNumberForFile(selectedFile)
@@ -124,16 +152,42 @@ export function WritingGuidePanel() {
     }
     if (project) {
       try {
-        const autoContext = await loadComposerAutoContext(project.path, detectedChapterNumber)
-        if (autoContext.chapterOutline.trim()) {
-          setComposerOutline(autoContext.chapterOutline)
+        const chapterOutline = detectedChapterNumber
+          ? await readChapterOutlineContent(project.path, detectedChapterNumber)
+          : ""
+        if (chapterOutline.trim()) {
+          setComposerOutline(chapterOutline)
+          lastAutoLoadedChapterRef.current = detectedChapterNumber ?? null
         }
-        if (autoContext.includeElements.trim()) {
-          setComposerIncludeElements(autoContext.includeElements)
-        }
+
+        // Load each setting category independently and fill into separate fields
         const loadedLabels: string[] = []
-        if (autoContext.chapterOutline.trim()) loadedLabels.push("章节细纲")
-        if (autoContext.includeElements.trim()) loadedLabels.push("人物/势力/能力/伏笔/地点设定")
+        const charContent = await readOutlineFolderContent(project.path, ["人物小传"])
+        if (charContent.trim()) {
+          setComposerCharacterSetting(charContent)
+          loadedLabels.push("人物设定")
+        }
+        const orgContent = await readOutlineFolderContent(project.path, ["组织势力设定", "势力设定"])
+        if (orgContent.trim()) {
+          setComposerOrgSetting(orgContent)
+          loadedLabels.push("势力设定")
+        }
+        const powerContent = await readOutlineFolderContent(project.path, ["金手指与能力体系", "能力体系"])
+        if (powerContent.trim()) {
+          setComposerPowerSetting(powerContent)
+          loadedLabels.push("能力体系")
+        }
+        const foreshadowContent = await readOutlineFolderContent(project.path, ["伏笔计划"])
+        if (foreshadowContent.trim()) {
+          setComposerForeshadowSetting(foreshadowContent)
+          loadedLabels.push("伏笔")
+        }
+        const locationContent = await readOutlineFolderContent(project.path, ["地点设定"])
+        if (locationContent.trim()) {
+          setComposerLocationSetting(locationContent)
+          loadedLabels.push("地点设定")
+        }
+        if (chapterOutline.trim()) loadedLabels.unshift("章节细纲")
         if (loadedLabels.length > 0) {
           setComposerAutoLoaded(`已自动载入：${loadedLabels.join("、")}。你可以继续手动修改。`)
         }
@@ -142,32 +196,87 @@ export function WritingGuidePanel() {
     setShowChapterComposer(true)
   }, [project, selectedFile])
 
+  useEffect(() => {
+    if (!showChapterComposer) return
+    const parsedChapterNumber = Number.parseInt(composerChapterNumber.trim(), 10)
+    if (!Number.isFinite(parsedChapterNumber) || parsedChapterNumber <= 0) {
+      if (lastAutoLoadedChapterRef.current !== null) {
+        setComposerOutline("")
+        lastAutoLoadedChapterRef.current = null
+      }
+      return
+    }
+    if (lastAutoLoadedChapterRef.current === parsedChapterNumber) return
+    void loadChapterOutlineIntoComposer(parsedChapterNumber)
+  }, [composerChapterNumber, loadChapterOutlineIntoComposer, showChapterComposer])
+
   const handleChapterComposerSend = useCallback(async () => {
-    if (!hasUsableLlm(llmConfig)) return
+    if (!hasUsableLlm(llmConfig)) {
+      window.alert("无法发起 AI 写作：请先在设置中配置 LLM（填写 API Key 和模型名称），或使用本地模型（Ollama）。")
+      return
+    }
     setShowChapterComposer(false)
+    setComposerSending(true)
+    setComposerProgress(["开始整理章纲写作请求..."])
+    setComposerContextPreview([])
 
     const parts: string[] = []
     if (composerChapterNumber.trim()) parts.push(`章节号：第${composerChapterNumber.trim()}章`)
     if (composerChapterTitle.trim()) parts.push(`章节标题：${composerChapterTitle.trim()}`)
     if (composerStoryGoal.trim()) parts.push(`故事目标：${composerStoryGoal.trim()}`)
     if (composerPerspectiveChar.trim()) parts.push(`视角人物：${composerPerspectiveChar.trim()}`)
+    // Merge auto-loaded settings + user-edited include elements into the prompt
+    const settingBlocks: string[] = []
+    if (composerCharacterSetting.trim()) settingBlocks.push(composerCharacterSetting.trim())
+    if (composerOrgSetting.trim()) settingBlocks.push(composerOrgSetting.trim())
+    if (composerPowerSetting.trim()) settingBlocks.push(composerPowerSetting.trim())
+    if (composerForeshadowSetting.trim()) settingBlocks.push(composerForeshadowSetting.trim())
+    if (composerLocationSetting.trim()) settingBlocks.push(composerLocationSetting.trim())
+    if (settingBlocks.length > 0) parts.push(`世界观与设定参考：\n${settingBlocks.join("\n\n---\n\n")}`)
     if (composerIncludeElements.trim()) parts.push(`需要包含的元素：${composerIncludeElements.trim()}`)
     if (composerExcludeElements.trim()) parts.push(`禁止出现/偏离：${composerExcludeElements.trim()}`)
     if (composerStyleReq.trim()) parts.push(`风格要求：${composerStyleReq.trim()}`)
+    if (composerModificationReq.trim()) parts.push(`修改需求/附加指令：${composerModificationReq.trim()}`)
     if (composerOutline.trim()) parts.push(`章节大纲参考：\n${composerOutline.trim()}`)
-    if (parts.length === 0) return
+    if (parts.length === 0) {
+      setComposerSending(false)
+      window.alert("请至少填写一项内容（章节号、标题、大纲等）再发起写作。")
+      return
+    }
 
     const prompt = "请根据以下章纲要求写作本章内容：\n\n" + parts.join("\n\n")
+    setComposerPromptPreview(prompt)
+    const contextPreviewLines: string[] = []
+    if (composerChapterNumber.trim()) contextPreviewLines.push(`章节号：第${composerChapterNumber.trim()}章`)
+    if (composerChapterTitle.trim()) contextPreviewLines.push(`章节标题：${composerChapterTitle.trim()}`)
+    if (composerOutline.trim()) contextPreviewLines.push(`章节细纲：已载入 ${composerOutline.trim().slice(0, 80)}${composerOutline.trim().length > 80 ? "..." : ""}`)
+    if (composerCharacterSetting.trim()) contextPreviewLines.push(`人物设定：已载入 ${composerCharacterSetting.trim().slice(0, 60)}${composerCharacterSetting.trim().length > 60 ? "..." : ""}`)
+    if (composerOrgSetting.trim()) contextPreviewLines.push(`势力设定：已载入 ${composerOrgSetting.trim().slice(0, 60)}${composerOrgSetting.trim().length > 60 ? "..." : ""}`)
+    if (composerPowerSetting.trim()) contextPreviewLines.push(`能力体系：已载入 ${composerPowerSetting.trim().slice(0, 60)}${composerPowerSetting.trim().length > 60 ? "..." : ""}`)
+    if (composerForeshadowSetting.trim()) contextPreviewLines.push(`伏笔计划：已载入 ${composerForeshadowSetting.trim().slice(0, 60)}${composerForeshadowSetting.trim().length > 60 ? "..." : ""}`)
+    if (composerLocationSetting.trim()) contextPreviewLines.push(`地点设定：已载入 ${composerLocationSetting.trim().slice(0, 60)}${composerLocationSetting.trim().length > 60 ? "..." : ""}`)
+    setComposerContextPreview(contextPreviewLines)
 
-    const store = useChatStore.getState()
-    store.addMessage("user", prompt, { taskLabel: "章纲写作" })
-    store.setStreaming(true)
-    store.setStreamingContent("")
+    let convId = outlineActiveConversationId
+    if (!convId) {
+      convId = outlineCreateConversation()
+      setComposerProgress((prev) => [...prev, "已创建“章纲与要求”对话会话。"])
+    }
+    outlineSetActiveConversation(convId)
 
-    const messages = chatMessagesToLLM(store.getActiveMessages())
+    const userMessage = { id: crypto.randomUUID(), role: "user" as const, content: prompt, sources: contextPreviewLines }
+    outlineAddMessage(convId, userMessage)
+    outlineAddMessage(convId, { id: crypto.randomUUID(), role: "assistant" as const, content: "", sources: contextPreviewLines })
+    outlineSetIsStreaming(true)
+    outlineSetStreamingContent("")
+    setComposerProgress((prev) => [...prev, "已将请求写入“章纲与要求”窗口。", "正在构建章节上下文包..."])
+
+    const historyMessages: ChatMessage[] = (useOutlineChatStore.getState().conversations.find((c) => c.id === convId)?.messages ?? [])
+      .filter((message) => (message.role === "user" || message.role === "assistant") && message.content.trim())
+      .map((message) => ({ role: message.role, content: message.content }))
     let result = ""
     try {
-      const llmMessages = [...messages]
+      const llmMessages = [...historyMessages]
       if (project) {
         const chapterNumber = Number.parseInt(composerChapterNumber.trim(), 10)
         const contextPack = await buildContextPack(
@@ -176,7 +285,8 @@ export function WritingGuidePanel() {
           Number.isFinite(chapterNumber) && chapterNumber > 0 ? chapterNumber : undefined,
         )
         const novelConfig = useWikiStore.getState().novelConfig
-        const budget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : undefined
+        const budget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
+        setComposerProgress((prev) => [...prev, "上下文包构建完成，正在请求模型生成正文..."])
         llmMessages.unshift({
           role: "system",
           content: [
@@ -196,21 +306,35 @@ export function WritingGuidePanel() {
       await streamChat(llmConfig, llmMessages, {
         onToken: (token) => {
           result += token
-          store.setStreamingContent(result)
+          outlineSetStreamingContent(result)
         },
         onDone: () => {
-          store.finalizeStream(result, [])
+          outlineReplaceLastAssistant(convId!, result, contextPreviewLines)
+          outlineSetStreamingContent("")
+          outlineSetIsStreaming(false)
+          setComposerProgress((prev) => [...prev, "生成完成，结果已显示在下方“章纲与要求”对话区。"])
+          setComposerSending(false)
         },
         onError: (error) => {
           console.error("章纲写作失败:", error)
-          store.finalizeStream(result || `错误: ${error.message}`, [])
+          outlineReplaceLastAssistant(convId!, result || `错误: ${error.message}`, contextPreviewLines)
+          outlineSetStreamingContent("")
+          outlineSetIsStreaming(false)
+          setComposerProgress((prev) => [...prev, `生成失败：${error.message}`])
+          setComposerSending(false)
         },
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      store.finalizeStream(`错误: ${message}`, [])
+      outlineReplaceLastAssistant(convId!, `错误: ${message}`, contextPreviewLines)
+      outlineSetStreamingContent("")
+      outlineSetIsStreaming(false)
+      outlineRemoveLastMessage(convId!)
+      outlineAddMessage(convId!, { id: crypto.randomUUID(), role: "assistant", content: `错误: ${message}`, sources: contextPreviewLines })
+      setComposerProgress((prev) => [...prev, `发送异常：${message}`])
+      setComposerSending(false)
     }
-  }, [llmConfig, project, composerChapterNumber, composerChapterTitle, composerStoryGoal, composerPerspectiveChar, composerIncludeElements, composerExcludeElements, composerStyleReq, composerOutline])
+  }, [llmConfig, outlineActiveConversationId, outlineCreateConversation, outlineSetActiveConversation, outlineAddMessage, outlineReplaceLastAssistant, outlineRemoveLastMessage, outlineSetStreamingContent, outlineSetIsStreaming, project, composerChapterNumber, composerChapterTitle, composerStoryGoal, composerPerspectiveChar, composerIncludeElements, composerExcludeElements, composerStyleReq, composerModificationReq, composerOutline, composerCharacterSetting, composerOrgSetting, composerPowerSetting, composerForeshadowSetting, composerLocationSetting])
 
   return (
     <div className="flex h-full flex-col">
@@ -245,10 +369,40 @@ export function WritingGuidePanel() {
               填写以下字段来指导AI写作本章内容。留空的字段将不会被注入提示词。
             </DialogDescription>
           </DialogHeader>
-          <div className="grid gap-4 overflow-y-auto max-h-[60vh] pr-1">
+          <div className="grid gap-3 overflow-y-auto max-h-[75vh] pr-2 pb-2">
             {composerAutoLoaded ? (
               <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300">
                 {composerAutoLoaded}
+              </div>
+            ) : null}
+            {(composerProgress.length > 0 || composerContextPreview.length > 0 || composerPromptPreview.trim()) ? (
+              <div className="space-y-3 rounded-md border border-sky-200 bg-sky-50/70 p-3 text-xs text-sky-800 dark:border-sky-900 dark:bg-sky-950/20 dark:text-sky-200">
+                <div>
+                  <div className="font-medium">发送进度</div>
+                  <div className="mt-1 space-y-1">
+                    {composerProgress.map((item, index) => (
+                      <div key={`${item}-${index}`}>- {item}</div>
+                    ))}
+                  </div>
+                </div>
+                {composerContextPreview.length > 0 ? (
+                  <div>
+                    <div className="font-medium">本次调取内容</div>
+                    <div className="mt-1 space-y-1">
+                      {composerContextPreview.map((item, index) => (
+                        <div key={`${item}-${index}`}>- {item}</div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {composerPromptPreview.trim() ? (
+                  <div>
+                    <div className="font-medium">本次发送提示词预览</div>
+                    <div className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap rounded border border-sky-200 bg-background/70 p-2 text-[11px] dark:border-sky-900">
+                      {composerPromptPreview}
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
             <div className="grid grid-cols-2 gap-3">
@@ -309,6 +463,71 @@ export function WritingGuidePanel() {
                 onChange={(e) => setComposerExcludeElements(e.target.value)}
               />
             </div>
+            {(composerCharacterSetting || composerOrgSetting || composerPowerSetting || composerForeshadowSetting || composerLocationSetting) ? (
+              <div className="space-y-3 rounded-md border border-emerald-500/20 bg-emerald-500/5 p-3">
+                <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">以下设定资料已自动载入（可手动编辑）：</p>
+                {composerCharacterSetting ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wg-char-setting" className="text-xs">人物设定</Label>
+                    <Textarea
+                      id="wg-char-setting"
+                      rows={3}
+                      className="text-xs"
+                      value={composerCharacterSetting}
+                      onChange={(e) => setComposerCharacterSetting(e.target.value)}
+                    />
+                  </div>
+                ) : null}
+                {composerOrgSetting ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wg-org-setting" className="text-xs">组织势力设定</Label>
+                    <Textarea
+                      id="wg-org-setting"
+                      rows={3}
+                      className="text-xs"
+                      value={composerOrgSetting}
+                      onChange={(e) => setComposerOrgSetting(e.target.value)}
+                    />
+                  </div>
+                ) : null}
+                {composerPowerSetting ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wg-power-setting" className="text-xs">金手指与能力体系</Label>
+                    <Textarea
+                      id="wg-power-setting"
+                      rows={3}
+                      className="text-xs"
+                      value={composerPowerSetting}
+                      onChange={(e) => setComposerPowerSetting(e.target.value)}
+                    />
+                  </div>
+                ) : null}
+                {composerForeshadowSetting ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wg-foreshadow-setting" className="text-xs">伏笔计划</Label>
+                    <Textarea
+                      id="wg-foreshadow-setting"
+                      rows={3}
+                      className="text-xs"
+                      value={composerForeshadowSetting}
+                      onChange={(e) => setComposerForeshadowSetting(e.target.value)}
+                    />
+                  </div>
+                ) : null}
+                {composerLocationSetting ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wg-location-setting" className="text-xs">地点设定</Label>
+                    <Textarea
+                      id="wg-location-setting"
+                      rows={3}
+                      className="text-xs"
+                      value={composerLocationSetting}
+                      onChange={(e) => setComposerLocationSetting(e.target.value)}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             <div className="space-y-1.5">
               <Label htmlFor="wg-style-req">风格要求</Label>
               <Input
@@ -316,6 +535,16 @@ export function WritingGuidePanel() {
                 placeholder="如：对白要简洁有力，环境描写需渲染紧张氛围"
                 value={composerStyleReq}
                 onChange={(e) => setComposerStyleReq(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="wg-mod-req">修改需求/附加指令</Label>
+              <Textarea
+                id="wg-mod-req"
+                placeholder="针对本章的特殊修改要求或附加写作需求"
+                rows={2}
+                value={composerModificationReq}
+                onChange={(e) => setComposerModificationReq(e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
@@ -335,13 +564,11 @@ export function WritingGuidePanel() {
             </Button>
             <TooltipProvider delay={200}>
               <Tooltip>
-                <TooltipTrigger
-                  render={(
-                    <Button onClick={handleChapterComposerSend} disabled={!composerChapterNumber.trim() && !composerChapterTitle.trim() && !composerOutline.trim()}>
-                      发起AI写作
-                    </Button>
-                  )}
-                />
+                <TooltipTrigger>
+                  <Button onClick={handleChapterComposerSend} disabled={!composerChapterNumber.trim() && !composerChapterTitle.trim() && !composerOutline.trim()}>
+                    {composerSending ? "正在发送..." : "发起AI写作"}
+                  </Button>
+                </TooltipTrigger>
                 <TooltipContent>将以上要求组织为提示词，发送到当前AI会话</TooltipContent>
               </Tooltip>
             </TooltipProvider>

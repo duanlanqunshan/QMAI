@@ -1,3 +1,4 @@
+pub mod agy_cli;
 pub mod claude_cli;
 mod cli_resolver;
 pub mod codex_cli;

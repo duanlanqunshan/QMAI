@@ -31,6 +31,14 @@ export async function startSixDimensionReviewRun({
   const preservedDimensionResults = dimensionKey && currentRun?.filePath === selectedFile
     ? currentRun.dimensionResults ?? {}
     : {}
+  // 解析当前实际使用的审稿模型名，让用户能看见
+  const { resolveNovelModel } = await import("@/lib/novel/model-resolver")
+  const { hasUsableLlm } = await import("@/lib/has-usable-llm")
+  const state = useWikiStore.getState()
+  const llmConfig = resolveNovelModel(state.llmConfig, state.novelConfig, "review")
+  const modelName = hasUsableLlm(llmConfig)
+    ? (llmConfig.model || llmConfig.provider || "未知模型")
+    : "未配置模型"
   useWikiStore.getState().setReviewRun({
     runId,
     projectPath,
@@ -39,7 +47,11 @@ export async function startSixDimensionReviewRun({
     results: [],
     dimensionResults: preservedDimensionResults,
     dimensionThinking: {},
+    modelName,
   })
+  // 创建本次审稿的 AbortController，挂到 store 供 UI 点"停止审稿"时调 abort()
+  const controller = new AbortController()
+  useWikiStore.getState().setReviewAbortController(controller)
 
   try {
     const dimensionResults = await runSixDimensionReview({
@@ -48,6 +60,7 @@ export async function startSixDimensionReviewRun({
       chapterNumber: meta?.chapterNumber,
       dimensionKeys: dimensionKey ? [dimensionKey] : undefined,
       callbacks: {
+        signal: controller.signal,
         onDimensionProgress: (activeDimension, dimensionProgress) => {
           useWikiStore.getState().finishReviewRun(runId, {
             running: true,
@@ -92,7 +105,7 @@ export async function startSixDimensionReviewRun({
     })
     await saveGenerationHistoryEntry(projectPath, {
       kind: "review",
-      title: meta?.chapterNumber ? t("novel.review.historyEntryTitle", { chapter: meta.chapterNumber }) : t("novel.review.historyEntryTitleNoChapter"),
+      title: meta?.chapterNumber ? t("novel.review.sixDimensionHistoryEntryTitle", { chapter: meta.chapterNumber }) : t("novel.review.sixDimensionHistoryEntryTitleNoChapter"),
       chapterNumber: meta?.chapterNumber,
       sourcePath: selectedFile,
       results: [],
@@ -101,14 +114,31 @@ export async function startSixDimensionReviewRun({
     await onHistorySaved?.()
   } catch (error) {
     console.error("六维审查失败:", error)
-    useWikiStore.getState().finishReviewRun(runId, { running: false, error: t("novel.review.runFailed") })
+    // 用户主动停止时，保留已跑完维度的结果，不显示"运行失败"
+    const isUserStop = controller.signal.aborted
+      || (error instanceof Error && error.message === "已停止生成")
+    // 非用户停止时把具体错误信息带上，方便用户排查（如未开启小说模式 / 审稿模型未配置）
+    const errorMessage = error instanceof Error ? error.message : String(error)
+    useWikiStore.getState().finishReviewRun(runId, {
+      running: true,
+      error: isUserStop ? t("novel.review.stopped") : `${t("novel.review.runFailed")}：${errorMessage}`,
+    })
   } finally {
+    // 释放 controller 引用
+    if (useWikiStore.getState().reviewAbortController === controller) {
+      useWikiStore.getState().setReviewAbortController(null)
+    }
     const current = useWikiStore.getState().reviewRun
-    if (current?.runId === runId) {
+    if (current?.runId === runId && !controller.signal.aborted) {
       useWikiStore.getState().finishReviewRun(runId, {
         running: false,
         results: current.results,
         dimensionResults: current.dimensionResults,
+        activeDimension: undefined,
+      })
+    } else if (current?.runId === runId && controller.signal.aborted) {
+      useWikiStore.getState().finishReviewRun(runId, {
+        running: false,
         activeDimension: undefined,
       })
     }

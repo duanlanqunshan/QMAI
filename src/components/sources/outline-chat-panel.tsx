@@ -185,7 +185,7 @@ function OutlineThinkingBlock({ content, open }: { content: string; open: boolea
   )
 }
 
-function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, activeMessagesLength, copied, projectPath, onSaveAsOutline, onCopy, onRegenerate }: {
+function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, activeMessagesLength, copied, projectPath, onSaveAsOutline, onSaveAsChapterContent, onCopy, onRegenerate }: {
   msg: import("@/stores/outline-chat-store").OutlineChatMessage
   index: number
   isStreaming: boolean
@@ -194,6 +194,7 @@ function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, ac
   copied: string | null
   projectPath: string | null
   onSaveAsOutline: (content: string) => Promise<void>
+  onSaveAsChapterContent?: (content: string) => Promise<void>
   onCopy: (content: string, id: string) => void
   onRegenerate: (index: number) => Promise<void>
 }) {
@@ -257,6 +258,11 @@ function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, ac
       {/* Action buttons */}
       {actionContent && !isStreaming ? (
         <div className="mt-2 flex gap-2 border-t pt-2">
+          {onSaveAsChapterContent && (
+            <button onClick={() => void onSaveAsChapterContent(actionContent)} className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:bg-accent text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800">
+              <Save className="h-3 w-3" /> 保存为章节内容
+            </button>
+          )}
           <button onClick={() => void onSaveAsOutline(actionContent)} className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:bg-accent">
             <Save className="h-3 w-3" /> 保存为大纲
           </button>
@@ -608,6 +614,33 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
     }
   }, [project])
 
+  const handleSaveAsChapterContent = useCallback(async (content: string) => {
+    if (!project) return
+    if (!selectedFile || !selectedFile.endsWith(".md")) {
+      setSaveStatus("保存失败：请先在左侧「知识树」中选中你要保存到的章节文档（.md）")
+      return
+    }
+    setSaveStatus("保存中...")
+    try {
+      const existing = await readFile(selectedFile).catch(() => "")
+      const match = existing.match(/^(---[\s\S]*?---)([\s\S]*)$/)
+      let newContent = content
+      if (match) {
+         const oldBody = match[2].trim()
+         newContent = `${match[1]}\n\n${oldBody ? oldBody + "\n\n" : ""}${content}\n`
+      } else {
+         const oldBody = existing.trim()
+         newContent = `${oldBody ? oldBody + "\n\n" : ""}${content}\n`
+      }
+      await writeFile(selectedFile, newContent)
+      useWikiStore.getState().bumpDataVersion()
+      const fileName = selectedFile.split(/[/\\]/).pop() ?? "当前文件"
+      setSaveStatus(`已追加至正文：${fileName}`)
+    } catch (err) {
+      setSaveStatus(`保存失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }, [project, selectedFile])
+
   return (
     <div className="flex h-full flex-col border-border bg-background">
       {/* Header with conversation tabs */}
@@ -711,6 +744,7 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
                   copied={copied}
                   projectPath={project?.path ?? null}
                   onSaveAsOutline={handleSaveAsOutline}
+                  onSaveAsChapterContent={handleSaveAsChapterContent}
                   onCopy={handleCopy}
                   onRegenerate={handleRegenerate}
                 />

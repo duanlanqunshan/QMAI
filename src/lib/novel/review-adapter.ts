@@ -18,7 +18,20 @@ export interface NovelReviewResult {
 
 export interface NovelReviewCallbacks {
   onThinking?: (content: string) => void
+  /**
+   * 阶段切换时被调用，传入阶段索引（0-based）和阶段标题。
+   * UI 层可据此显示"第 X/7 阶段"的实时进度条。
+   */
+  onStageChange?: (stageIndex: number, stageTitle: string) => void
 }
+
+/** 审稿7阶段标题（外部用于UI进度显示） */
+export const REVIEW_STAGE_TITLES = [
+  "阶段1：审查任务识别 / 阶段2：上下文检索",
+  "阶段3：章节目标对齐 / 阶段4：事实与记忆核对",
+  "阶段5：逐维度审查 / 阶段6：阻断判定",
+  "阶段7：二次复核",
+]
 
 const REVIEW_DIMENSIONS = [
   "是否违背总大纲",
@@ -51,7 +64,9 @@ const REVIEW_STAGES = [
 ]
 
 export function buildReviewPrompt(pack: ContextPack, chapterContent: string): string {
-  return `${contextPackToPrompt(pack)}
+  const novelConfig = useWikiStore.getState().novelConfig
+  const contextBudget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
+  return `${contextPackToPrompt(pack, contextBudget)}
 
 阶段式深度审查工作流：
 ${REVIEW_STAGES.map((stage) => `- ${stage}：必须使用高级 thinking，先分析证据，再给结论。`).join("\n")}
@@ -109,24 +124,31 @@ export async function reviewChapter(
   const novelMode = useWikiStore.getState().novelMode
   if (!novelMode) return []
 
-  const contextPack = await buildContextPack(
-    projectPath,
-    `审稿第${chapterNumber || "?"}章`,
-    chapterNumber,
-  )
+  let contextPack: ContextPack
+  try {
+    contextPack = await buildContextPack(
+      projectPath,
+      `审稿第${chapterNumber || "?"}章`,
+      chapterNumber,
+    )
+  } catch (err) {
+    console.error("[Novel Review] buildContextPack failed:", err)
+    return []
+  }
 
   if (signal?.aborted) throw new Error("已停止生成")
   const outputLang = getOutputLanguage()
   const langReminder = buildLanguageReminder(outputLang)
 
   const systemPrompt = `你是一个专业的小说审稿编辑。你的任务是检查章节内容是否存在连贯性问题。
-前置阶段请输出审查分析摘要；只有用户明确要求“最终审查 JSON”时，才严格按照 JSON 数组格式输出检查结果，不要输出任何其他内容。
+前置阶段请输出审查分析摘要；只有用户明确要求"最终审查 JSON"时，才严格按照 JSON 数组格式输出检查结果，不要输出任何其他内容。
 ${langReminder}`
 
   const userPrompt = buildReviewPrompt(contextPack, chapterContent)
   const stageThinking = new Map<string, string>()
 
   try {
+    callbacks.onStageChange?.(0, REVIEW_STAGE_TITLES[0])
     const stageOne = await runReviewStage(
       llmConfig,
       systemPrompt,
@@ -136,6 +158,7 @@ ${langReminder}`
       stageThinking,
       signal,
     )
+    callbacks.onStageChange?.(1, REVIEW_STAGE_TITLES[1])
     const stageTwo = await runReviewStage(
       llmConfig,
       systemPrompt,
@@ -145,6 +168,7 @@ ${langReminder}`
       stageThinking,
       signal,
     )
+    callbacks.onStageChange?.(2, REVIEW_STAGE_TITLES[2])
     const stageThree = await runReviewStage(
       llmConfig,
       systemPrompt,
@@ -155,6 +179,7 @@ ${langReminder}`
       signal,
     )
 
+    callbacks.onStageChange?.(3, REVIEW_STAGE_TITLES[3])
     const result = await runReviewStage(
       llmConfig,
       systemPrompt,
@@ -233,11 +258,31 @@ async function runReviewStage(
     { role: "user", content: userPrompt },
   ]
 
-  let result = ""
+  // content 通道与 reasoning 通道分别累积：reasoning:high 模式下模型会把阶段分析
+  // 写进 reasoning channel，content channel 是空——此时必须用 reasoning 文本
+  // 覆盖"正在分析..."占位文本，否则 UI 会一直停留在"正在分析..."。
+  let contentResult = ""
+  let reasoningResult = ""
+  const publishLatest = () => {
+    // 优先用 content 通道；content 为空但 reasoning 有内容时，用 reasoning 文本展示
+    const display = contentResult.trim() ? contentResult : reasoningResult.trim()
+      ? `【思考过程】\n${reasoningResult}`
+      : ""
+    publishReviewStageThinking(
+      stageThinking,
+      callbacks,
+      stageTitle,
+      display || "正在分析...",
+    )
+  }
   const streamCallbacks: StreamCallbacks = {
     onToken: (token: string) => {
-      result += token
-      publishReviewStageThinking(stageThinking, callbacks, stageTitle, result)
+      contentResult += token
+      publishLatest()
+    },
+    onReasoningToken: (token: string) => {
+      reasoningResult += token
+      publishLatest()
     },
     onDone: () => {},
     onError: (error: Error) => {
@@ -274,7 +319,10 @@ async function runReviewStage(
   }
 
   if (signal?.aborted) throw new Error("已停止生成")
-  return result.trim()
+  // 阶段分析任务不要求最终 JSON，content 通道可能为空（reasoning:high 把分析写进 reasoning）。
+  // 此时把 reasoning 当作阶段产物向上返回，让后续阶段能引用 reasoning 内容做最终复核。
+  const stageOutput = contentResult.trim() || reasoningResult.trim()
+  return stageOutput
 }
 
 function combineSignals(signalA: AbortSignal, signalB: AbortSignal): AbortSignal {
