@@ -1,5 +1,6 @@
 import type { ChatMessage } from "@/lib/llm-providers"
 import { parseFrontmatter } from "@/lib/frontmatter"
+import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
 
 export interface ChapterBodySelection {
   start: number
@@ -13,7 +14,7 @@ export type ChapterSelectionAction = "polish" | "de-ai"
 const POLISH_SYSTEM_PROMPT = [
   "请在不改动核心剧情事实、人物关系、时间线和关键设定的前提下润色表达。",
   "保留原段落的叙事视角、信息密度和情绪走向。",
-  "增强画面感、节奏感、动作细节和文字流畅度，但不要扩写成新的剧情。",
+  "改善节奏、必要细节和文字流畅度，不堆砌画面，不扩写成新的剧情。",
   "输出仅返回润色后的正文片段，不要解释。",
 ].join("\n")
 
@@ -37,13 +38,13 @@ export function replaceWholeChapterBody(currentMarkdown: string, replacementMark
   return rawBlock + rebuildChapterBody(heading, replacementBody)
 }
 
-export function buildPolishSelectionMessages(content: string, instruction = ""): ChatMessage[] {
+export function buildPolishSelectionMessages(content: string, instruction = "", customSkill?: string): ChatMessage[] {
   if (!content.trim()) throw new Error("润色内容为空，无法处理")
   const userPrompt = instruction.trim()
     ? `请润色修改下面选中的小说正文片段。\n修改要求：${instruction.trim()}\n\n输出仅返回修改润色后的正文片段，绝对不要有任何解释、前后缀或多余文字。\n\n选中的正文如下：\n${content}`
     : "请润色下面选中的小说正文片段。\n\n输出仅返回润色后的正文片段，不要解释。\n\n正文如下：\n\n" + content;
   return [
-    { role: "system", content: POLISH_SYSTEM_PROMPT },
+    { role: "system", content: `${buildHumanWritingDirective(customSkill)}\n\n${POLISH_SYSTEM_PROMPT}` },
     {
       role: "user",
       content: userPrompt,

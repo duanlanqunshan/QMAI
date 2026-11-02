@@ -70,5 +70,12 @@ soul文档软件更新分析.md
 # === 本地更新日志/技术文档（与软件功能无关）===
 GenxinLOG/
 
+# === 本地工具/索引（与软件功能无关）===
+.codegraph/
+brand-replace/
+
 # === 杂项 ===
 /1.txt
+
+# ���� ONNX embedding �� ORT wasm ���п⣨npm dev/build ǰ�� scripts/sync-ort-assets.mjs �� node_modules ���ɣ�Լ 27MB��
+public/ort/

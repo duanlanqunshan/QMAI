@@ -11,7 +11,23 @@ export { isFetchNetworkError } from "./tauri-fetch"
 export interface StreamCallbacks {
   onToken: (token: string) => void
   onReasoningToken?: (token: string) => void
-  onDone: () => void
+  /**
+   * 流结束回调。
+   * - 正常结束：info.finishReason 取自 provider 末段 chunk 的 stop 信号
+   *   （OpenAI: `finish_reason`、Anthropic: `stop_reason`、Gemini: `finishReason`）；
+   *   未知 provider 或本地 CLI 透传可能为 undefined。
+   * - 用户/超时取消：仍调 onDone，info 为 undefined。
+   * - 错误：调 onError，不调 onDone。
+   *
+   * 常见 finishReason 取值：
+   *   - "stop"        模型自然结束（正常）
+   *   - "length"      max_tokens 用尽，输出被截断（关键信号，调用方应提示用户）
+   *   - "content_filter" 内容被过滤
+   *   - "tool_use"     主动调用工具
+   *
+   * 旧的 `onDone: () => void` 仍可调用——info 为可选参数，向后兼容。
+   */
+  onDone: (info?: { finishReason?: string }) => void
   onError: (error: Error) => void
 }
 
@@ -39,16 +55,94 @@ async function streamViaCodexCli(
   return mod.streamCodexCli(config, messages, callbacks, signal, requestOverrides)
 }
 
-const DECODER = new TextDecoder()
 const NETWORK_RETRY_DELAYS_MS = [30_000, 60_000, 90_000, 120_000]
 export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 30 * 60 * 1000
+
+/**
+ * SSE stream terminator markers across the providers we support.
+ *
+ * Why this exists: OpenAI-compatible parsers (parseOpenAiLine /
+ * parseResponsesLine) return `null` for the `data: [DONE]` sentinel
+ * instead of signaling end-of-stream. Gemini's parser does the same
+ * for its `finishReason` event. Anthropic emits a `message_stop` event
+ * and similarly lets the parser drop it as `null`.
+ *
+ * Without this check, the reader loop keeps calling `reader.read()`
+ * after the terminator has arrived, waiting for the provider or proxy
+ * to close the HTTP body. Most well-behaved endpoints do close it
+ * quickly, but some intermediate proxies (and certain misbehaving
+ * OpenAI-compatible relays) hold the body open anyway — which surfaces
+ * to users as "still generating" for tens of minutes until the 30-min
+ * backstop fires. Detecting the terminator and cancelling the reader
+ * lets us end the stream deterministically as soon as the upstream
+ * told us it is done.
+ */
+function isStreamTerminatorLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith("data:")) return false
+  const data = trimmed.slice(5).trim()
+  if (data === "[DONE]") return true
+  // Anthropic Messages API emits these terminal event types; the
+  // anthropic parser returns null for them but the upstream body may
+  // not close promptly.
+  if (data === "event: message_stop" || data.startsWith('{"type":"message_stop"')) return true
+  return false
+}
+
+/**
+ * 启发式从 SSE chunk 行里抽 provider 末段 finish_reason / stop_reason / finishReason。
+ * 支持：
+ *   - OpenAI 兼容：`"finish_reason":"stop"` / `"finish_reason":"length"` 出现在最后 chunk 的 choices[].finish_reason
+ *   - Anthropic：`message_delta` 事件里 `"stop_reason":"end_turn"` / `"stop_reason":"max_tokens"`
+ *   - Gemini：`"finishReason":"STOP"` 出现在最后 chunk 的 candidates[].finishReason
+ *
+ * 输入是 strip 掉 `data: ` 前缀后的 JSON 字符串。非 JSON / 不含该字段返回 undefined。
+ *
+ * 这一层是有意做成纯字符串探针，不依赖任何 provider 类型契约：
+ * OpenAI-compatible 中转/Gemini/Anthropic 三家字段名都不一样，强行加接口反而脆。
+ * 实际 SSE chunk 里 finish_reason 字段名稳定，JSON.parse 之后探三个 key 即可，
+ * parse 失败就当没有，永远不抛错。
+ */
+function tryExtractFinishReasonFromLine(line: string): string | undefined {
+  const data = line.startsWith("data:") ? line.slice(5).trim() : line.trim()
+  if (!data || data === "[DONE]" || !data.startsWith("{")) return undefined
+  let payload: unknown
+  try {
+    payload = JSON.parse(data)
+  } catch {
+    return undefined
+  }
+  if (!payload || typeof payload !== "object") return undefined
+  const candidates: unknown[] = []
+  // 直挂顶层（罕见）
+  candidates.push(payload)
+  // Anthropic 的 message_delta 事件：{ type: "message_delta", delta: { stop_reason, stop_sequence } }
+  // Gemini/OpenAI 都把信号挂在 choices / candidates 数组的元素里。
+  for (const key of ["choices", "candidates", "delta", "message", "usage"]) {
+    const arr = (payload as Record<string, unknown>)[key]
+    if (Array.isArray(arr)) {
+      for (const item of arr) candidates.push(item)
+    } else if (arr && typeof arr === "object") {
+      candidates.push(arr)
+    }
+  }
+  for (const c of candidates) {
+    if (!c || typeof c !== "object") continue
+    const rec = c as Record<string, unknown>
+    const v =
+      rec["finish_reason"] ?? rec["stop_reason"] ?? rec["finishReason"] ?? rec["_stopReason"]
+    if (typeof v === "string" && v.length > 0) return v
+  }
+  return undefined
+}
+
 
 export function shouldRetryWithBrowserFetch(errorDetail: string): boolean {
   return /client not allowed/i.test(errorDetail) && /tauri-plugin-http/i.test(errorDetail)
 }
 
-function parseLines(chunk: Uint8Array, buffer: string): [string[], string] {
-  const text = buffer + DECODER.decode(chunk, { stream: true })
+function parseLines(chunk: Uint8Array, buffer: string, decoder: TextDecoder): [string[], string] {
+  const text = buffer + decoder.decode(chunk, { stream: true })
   const lines = text.split("\n")
   const remaining = lines.pop() ?? ""
   return [lines, remaining]
@@ -57,7 +151,10 @@ function parseLines(chunk: Uint8Array, buffer: string): [string[], string] {
 function waitForRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false)
   return new Promise((resolve) => {
-    const timeoutId = setTimeout(() => resolve(true), ms)
+    const timeoutId = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve(true)
+    }, ms)
     const onAbort = () => {
       clearTimeout(timeoutId)
       resolve(false)
@@ -81,8 +178,15 @@ export async function streamChat(
    */
   requestOverrides?: RequestOverrides,
 ): Promise<void> {
+  if (signal?.aborted) { callbacks.onDone(); return }
   const runtimeConfig = await resolveRuntimeLocalCliConfig(config)
-  const { onToken, onDone, onError } = callbacks
+  if (signal?.aborted) { callbacks.onDone(); return }
+  const { onToken, onError } = callbacks
+  // onDone 在多处分支被调用（正常结束 / 用户取消 / abort / timeout-after-retry）。
+  // 我们把实际"模型自然停止"信号抽到 finishReason 局部，仅在正常路径回传；
+  // 取消/timeout 路径仍调 onDone() 不带 info，让 onDone(info?) 的可选语义保持简单。
+  const onDone = callbacks.onDone
+  let finishReason: string | undefined
 
   // Claude Code CLI uses a subprocess transport (stdin/stdout), not
   // HTTP. Dispatch before getProviderConfig — that function throws for
@@ -108,18 +212,21 @@ export async function streamChat(
   let timeoutController: AbortController | undefined
   let timeoutFired = false
 
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+  const onUserAbort = () => {
+    clearTimeout(timeoutId)
+    timeoutController?.abort()
+  }
+  try {
   if (typeof AbortSignal.timeout === "function") {
     timeoutController = new AbortController()
-    const timeoutId = setTimeout(() => {
+    timeoutId = setTimeout(() => {
       timeoutFired = true
       timeoutController?.abort()
     }, timeoutMs)
 
     if (signal) {
-      signal.addEventListener("abort", () => {
-        clearTimeout(timeoutId)
-        timeoutController?.abort()
-      })
+      signal.addEventListener("abort", onUserAbort, { once: true })
     }
     combinedSignal = timeoutController.signal
   }
@@ -137,6 +244,7 @@ export async function streamChat(
     const httpFetch = await getHttpFetch()
     let attempt = 0
     while (true) {
+      if (combinedSignal?.aborted) throw new DOMException("请求已取消", "AbortError")
       try {
         response = await httpFetch(providerConfig.url, requestInit)
         if (response.ok) {
@@ -252,6 +360,7 @@ export async function streamChat(
   }
 
   const reader = response.body.getReader()
+  const decoder = new TextDecoder()
   let lineBuffer = ""
 
   // Diagnostic counters. Some OpenAI-compatible endpoints stream
@@ -281,10 +390,13 @@ export async function streamChat(
   try {
     while (true) {
       const { done, value } = await reader.read()
+      if (combinedSignal?.aborted) throw new DOMException("请求已取消", "AbortError")
 
       if (done) {
+        lineBuffer += decoder.decode()
         if (lineBuffer.trim()) {
           const trimmed = lineBuffer.trim()
+          finishReason = tryExtractFinishReasonFromLine(trimmed) ?? finishReason
           reasoningCharsObserved += countReasoningCharsInLine(trimmed)
           recordReasoning(trimmed)
           const token = providerConfig.parseStream(trimmed)
@@ -293,16 +405,38 @@ export async function streamChat(
         break
       }
 
-      const [lines, remaining] = parseLines(value, lineBuffer)
+      const [lines, remaining] = parseLines(value, lineBuffer, decoder)
       lineBuffer = remaining
 
+      let terminatorSeen = false
       for (const line of lines) {
         const trimmed = line.trim()
         if (!trimmed) continue
+        if (isStreamTerminatorLine(trimmed)) {
+          terminatorSeen = true
+        }
+        // 抽 provider 末段 chunk 的 finish 信号（OpenAI finish_reason / Anthropic stop_reason / Gemini finishReason）。
+        // 启发式纯字符串探针；漏抽不致命，抓住就用来走「层4 截断告警」。
+        // 保留最后一个非空值——一般只出现在最后那一两个 chunk。
+        const extracted = tryExtractFinishReasonFromLine(trimmed)
+        if (extracted) finishReason = extracted
         reasoningCharsObserved += countReasoningCharsInLine(trimmed)
         recordReasoning(trimmed)
         const token = providerConfig.parseStream(trimmed)
         if (token !== null) recordToken(token)
+      }
+
+      // The provider signaled end-of-stream via `[DONE]` /
+      // `message_stop`. End the reader now rather than waiting for
+      // the upstream body to close; that close can be delayed by
+      // proxies and hold generation open for tens of minutes.
+      if (terminatorSeen) {
+        try {
+          await reader.cancel()
+        } catch {
+          // ignore cancel failure — releasing lock below
+        }
+        break
       }
     }
 
@@ -328,8 +462,12 @@ export async function streamChat(
       return
     }
 
-    onDone()
+    onDone({ finishReason })
   } catch (err) {
+    if (timeoutFired) {
+      onError(new Error(`模型请求超过 ${Math.round(timeoutMs / 60000)} 分钟，已停止。`))
+      return
+    }
     if (err instanceof Error && (err.name === "AbortError" || (signal?.aborted))) {
       onDone()
       return
@@ -344,6 +482,10 @@ export async function streamChat(
     onError(err instanceof Error ? err : new Error(String(err)))
   } finally {
     reader.releaseLock()
+  }
+  } finally {
+    clearTimeout(timeoutId)
+    signal?.removeEventListener("abort", onUserAbort)
   }
 }
 

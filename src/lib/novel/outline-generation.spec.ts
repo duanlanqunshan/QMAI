@@ -55,6 +55,7 @@ describe("outline-generation context fallback", () => {
       terminologyGuard: "术语守卫：\"青铜钥\"不能改名。",
       relatedSettings: "祠堂设定",
       canonRules: "",
+      characterBios: "",
       writingStyle: "",
       searchResults: "",
       graphSearchResults: "",

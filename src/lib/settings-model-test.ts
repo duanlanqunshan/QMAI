@@ -14,6 +14,8 @@ export interface LlmModelTestResult {
 export interface EmbeddingModelTestResult {
   model: string
   dimensions: number
+  /** 本地 ONNX 模式下实际使用的推理设备；API 模式无此字段。 */
+  device?: "webgpu" | "wasm"
 }
 
 export interface RerankModelTestResult {
@@ -191,6 +193,32 @@ export async function testSettingsLlmModel(config: LlmConfig): Promise<LlmModelT
 }
 
 export async function testSettingsEmbeddingModel(config: EmbeddingConfig): Promise<EmbeddingModelTestResult> {
+  // 本地 ONNX 模式：不需要 endpoint/model 名称，直接加载目录并跑一条测试向量。
+  if (config.provider === "local-onnx") {
+    const dir = config.localModelDir?.trim()
+    if (!dir) {
+      throw new Error("请先选择本地模型目录后再测试。")
+    }
+    const vector = await fetchEmbedding(
+      "这是一段用于测试嵌入模型可用性的短文本。",
+      config,
+      1,
+      "query",
+    )
+    if (!vector || vector.length === 0) {
+      throw new Error(
+        getLastEmbeddingError()
+        ?? "本地模型没有返回有效向量，请检查模型目录是否完整。",
+      )
+    }
+    const { getLocalPipelineDevice } = await import("./embedding/local-onnx")
+    return {
+      model: config.localModelDir ?? "本地 ONNX 模型",
+      dimensions: vector.length,
+      device: getLocalPipelineDevice() ?? undefined,
+    }
+  }
+
   const model = ensureModel(config.model, "请先填写嵌入模型名称后再测试。")
   if (!config.endpoint.trim()) {
     throw new Error("请先填写嵌入接口地址后再测试。")

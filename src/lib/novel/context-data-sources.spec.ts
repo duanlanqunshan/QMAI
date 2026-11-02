@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/commands/fs", () => ({
   readFile: vi.fn(),
+  listDirectory: vi.fn(),
 }))
 
 vi.mock("@/lib/search", async () => {
@@ -12,9 +13,10 @@ vi.mock("@/lib/search", async () => {
   }
 })
 
-import { readFile } from "@/commands/fs"
+import { readFile, listDirectory } from "@/commands/fs"
 import { searchWiki } from "@/lib/search"
 import {
+  characterBioDataSource,
   extractFrontmatterList,
   normalizeMetaValue,
   relatedSettingsDataSource,
@@ -23,6 +25,7 @@ import {
 
 const mockedReadFile = vi.mocked(readFile)
 const mockedSearchWiki = vi.mocked(searchWiki)
+const mockedListDirectory = vi.mocked(listDirectory)
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -113,4 +116,128 @@ describe("context data sources helpers", () => {
     expect(related).toContain("夜谈密议设定")
     expect(related.indexOf("宫廷权谋设定")).toBeLessThan(related.indexOf("江湖旧设定"))
   })
+
+  it("P2-9: 人物小传按本章实体裁剪 —— 未出场人物的小传不注入", async () => {
+    mockedListDirectory.mockImplementation(async (path) => {
+      if (String(path).endsWith("wiki/outlines")) {
+        return [
+          { name: "人物小传", path: "/Novel/wiki/outlines/人物小传", is_dir: true, children: [
+            { name: "主角.md", path: "/Novel/wiki/outlines/人物小传/主角.md", is_dir: false },
+            { name: "反派机关师.md", path: "/Novel/wiki/outlines/人物小传/反派机关师.md", is_dir: false },
+          ] },
+        ] as never
+      }
+      return [] as never
+    })
+    mockedReadFile.mockImplementation(async (path) => {
+      const p = String(path)
+      if (p.endsWith("主角.md")) return "---\noutline_category: characters\ntitle: 主角\n---\n\n# 主角\n\n【基础信息】\n24岁，夜枭会逃奴，左肩旧伤。\n\n【性格】\n沉默寡言。"
+      if (p.endsWith("反派机关师.md")) return "---\noutline_category: characters\ntitle: 反派机关师\n---\n\n# 反派机关师\n\n【基础信息】\n40岁，操纵傀儡机关。\n\n【性格】\n冷酷。"
+      return ""
+    })
+
+    const scope = {
+      ...createScope(["主角"]),
+      isEmpty: () => false,
+      has: (t: string) => t === "character",
+    } as never
+
+    const bios = await characterBioDataSource.load({
+      projectPath: "/Novel",
+      task: "生成第9章",
+      chapterNumber: 9,
+      entityScope: scope,
+      config: {
+        recentSummaryWindow: 8,
+        searchTopK: 5,
+        snapshotLookback: 3,
+        revisionFeedbackWindowConfig: {},
+      },
+    })
+
+    expect(bios).toContain("主角")
+    expect(bios).toContain("24岁")
+    expect(bios).not.toContain("反派机关师")
+  })
+
+  it("P2-9: scope 为空时人物小传退化为加载全部", async () => {
+    mockedListDirectory.mockImplementation(async (path) => {
+      if (String(path).endsWith("wiki/outlines")) {
+        return [
+          { name: "人物小传", path: "/Novel/wiki/outlines/人物小传", is_dir: true, children: [
+            { name: "主角.md", path: "/Novel/wiki/outlines/人物小传/主角.md", is_dir: false },
+            { name: "反派机关师.md", path: "/Novel/wiki/outlines/人物小传/反派机关师.md", is_dir: false },
+          ] },
+        ] as never
+      }
+      return [] as never
+    })
+    mockedReadFile.mockImplementation(async (path) => {
+      const p = String(path)
+      if (p.endsWith("主角.md")) return "---\ntitle: 主角\n---\n\n# 主角\n\n【基础信息】\n24岁。\n\n【性格】\n沉默。"
+      if (p.endsWith("反派机关师.md")) return "---\ntitle: 反派机关师\n---\n\n# 反派机关师\n\n【基础信息】\n40岁。\n\n【性格】\n冷酷。"
+      return ""
+    })
+
+    const bios = await characterBioDataSource.load({
+      projectPath: "/Novel",
+      task: "生成第1章",
+      chapterNumber: 1,
+      entityScope: { ...createScope([]), isEmpty: () => true, has: () => false } as never,
+      config: {
+        recentSummaryWindow: 8,
+        searchTopK: 5,
+        snapshotLookback: 3,
+        revisionFeedbackWindowConfig: {},
+      },
+    })
+
+    expect(bios).toContain("主角")
+    expect(bios).toContain("反派机关师")
+  })
+
+  it("人物小传兼容无【基础信息】段的格式（**键值行 兜底提取）", async () => {
+    mockedListDirectory.mockImplementation(async (path) => {
+      if (String(path).endsWith("wiki/outlines")) {
+        return [
+          { name: "人物小传", path: "/Novel/wiki/outlines/人物小传", is_dir: true, children: [
+            { name: "主角.md", path: "/Novel/wiki/outlines/人物小传/主角.md", is_dir: false },
+          ] },
+        ] as never
+      }
+      return [] as never
+    })
+    mockedReadFile.mockImplementation(async (path) => {
+      if (String(path).endsWith("主角.md")) {
+        return "---\noutline_category: characters\ntitle: 主角\n---\n\n# 主角\n\n**身份**：第二视角系统创始人\n\n**年龄**：33岁\n\n### 一句话标签\n\n理性而克制。"
+      }
+      return ""
+    })
+
+    const bios = await characterBioDataSource.load({
+      projectPath: "/Novel",
+      task: "生成第1章",
+      chapterNumber: 1,
+      config: {
+        recentSummaryWindow: 8,
+        searchTopK: 5,
+        snapshotLookback: 3,
+        revisionFeedbackWindowConfig: {},
+      },
+    })
+
+    expect(bios).toContain("主角")
+    expect(bios).toContain("身份：第二视角系统创始人")
+    expect(bios).toContain("33岁")
+  })
 })
+
+function createScope(characters: string[]) {
+  return {
+    characters: new Set(characters),
+    locations: new Set<string>(),
+    organizations: new Set<string>(),
+    items: new Set<string>(),
+    powers: new Set<string>(),
+  }
+}

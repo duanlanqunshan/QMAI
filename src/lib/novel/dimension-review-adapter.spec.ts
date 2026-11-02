@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
     terminologyGuard: "术语守卫：\"族谱缺页\"必须保持原称呼，不得改写。",
     relatedSettings: "祠堂位于村东，只有一扇正门。",
     canonRules: "不能提前揭露小晴真实身份。",
+    characterBios: "",
     writingStyle: "短句、悬疑、画面感。",
     searchResults: "相关记忆：旧钥匙来自第6章。",
     graphSearchResults: "旧钥匙 -> 祠堂 -> 族谱缺页。",

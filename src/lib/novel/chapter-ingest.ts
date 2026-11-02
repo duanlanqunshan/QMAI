@@ -321,7 +321,7 @@ export async function ingestChapter(
   }
   const body = parsed.body
 
-  const extractedSnapshot = await extractSnapshotWithLLM(chapterNumber, body, runtimeLlmConfig)
+  const extractedSnapshot = await extractSnapshotWithLLM(chapterNumber, body, runtimeLlmConfig, { projectPath: pp })
   const snapshot = extractedSnapshot ? canonicalizeSnapshotCharacters(extractedSnapshot) : null
 
   if (!snapshot) {
@@ -509,7 +509,7 @@ function normalizeOutlineIngestError(err: unknown): Error {
   return new Error(message)
 }
 
-function robustParseJson(rawText: string): any {
+export function robustParseJson(rawText: string): any {
   let text = rawText.trim()
   const markdownMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i)
   if (markdownMatch) {
@@ -546,8 +546,27 @@ function robustParseJson(rawText: string): any {
         clean += char
         isEscaped = true
       } else if (char === '"') {
-        clean += char
-        inString = false
+        // 区分“真正的字符串结束引号”与“未转义的内嵌引号”（LLM 最常见 JSON 错误来源）
+        let j = i + 1
+        while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\n" || text[j] === "\r")) {
+          j++
+        }
+        const nextChar = text[j]
+        const isRealClose =
+          nextChar === undefined ||
+          nextChar === "," ||
+          nextChar === "}" ||
+          nextChar === "]" ||
+          nextChar === ":" ||
+          nextChar === '"' ||
+          nextChar === "{"
+        if (isRealClose) {
+          clean += char
+          inString = false
+        } else {
+          // 内嵌未转义引号：转义后保留在字符串内
+          clean += '\\"'
+        }
       } else if (char === "\n") {
         clean += "\\n"
       } else if (char === "\r") {
@@ -594,31 +613,283 @@ function robustParseJson(rawText: string): any {
     }
   }
 
-  clean = clean.replace(/,\s*([}\]])/g, "$1")
-
-  // 修补 LLM 偶发把空字段写成 `"key":}}` 或 `"key":]}` 这种缺值模式
-  // （按 schema 这里本应是数组 `[` 或对象 `{`）。把紧跟在 `:` 后的右括号替换为 `[]`/`{}`。
-  clean = clean.replace(/"([^"\\]+)"\s*:\s*}/g, '"$1":{}')
-  clean = clean.replace(/"([^"\\]+)"\s*:\s*]/g, '"$1":[]')
-  clean = clean.replace(/"([^"\\]+)"\s*:\s*,/g, '"$1":"",')
-
-  try {
-    return JSON.parse(clean)
-  } catch (firstErr) {
+  // 逐级修复尝试。关键约束：合法 JSON 必须在 #1 原样通过，任何修复规则
+  // 都只在前面全部失败后才执行（回归教训：旧版补逗号正则在解析前就对全文
+  // 做替换、且不感知字符串边界，会把合法输出改坏——"chapter-10" 被改成
+  // "chapter-10, "、10 被劈成 1, 0，导致 V8 报
+  // "Expected double-quoted property name"）。
+  let firstErr: unknown
+  let current = clean
+  const tryParse = (candidate: string): { ok: true; value: any } | { ok: false } => {
     try {
-      let repaired = clean.replace(/("|-?\d+|true|false|null|\]|\})\s*("[\w$-]+"\s*:)/g, "$1, $2")
-      repaired = repaired.replace(/,\s*([}\]])/g, "$1")
-      return JSON.parse(repaired)
-    } catch {
-      throw firstErr
+      return { ok: true, value: JSON.parse(candidate) }
+    } catch (err) {
+      if (firstErr === undefined) firstErr = err
+      return { ok: false }
     }
+  }
+
+  // #1 字符级清理后的原样解析（合法输出在这里直接成功）
+  let attempt = tryParse(current)
+  if (attempt.ok) return attempt.value
+
+  // #2 移除尾逗号（仅作用于字符串外部，不碰字符串内容）
+  current = replaceOutsideStrings(current, /,\s*([}\]])/g, "$1")
+  attempt = tryParse(current)
+  if (attempt.ok) return attempt.value
+
+  // #2.5 清理被截断在数字小数点的孤立 "."（如 "1." 后直接闭合括号）
+  current = replaceOutsideStrings(current, /(\d)\.(?=\s*[}\],])/g, "$1")
+  attempt = tryParse(current)
+  if (attempt.ok) return attempt.value
+
+  // #3 修补 LLM 偶发把空字段写成 `"key":}}` / `"key":]}` / `"key":,` 的缺值模式。
+  // clean 阶段已把字符串内部的引号全部转义，因此该模式只会出现在字符串外部。
+  current = current
+    .replace(/"([^"\\]+)"\s*:\s*}/g, '"$1":{}')
+    .replace(/"([^"\\]+)"\s*:\s*]/g, '"$1":[]')
+    .replace(/"([^"\\]+)"\s*:\s*,/g, '"$1":"",')
+  attempt = tryParse(current)
+  if (attempt.ok) return attempt.value
+
+  // #4 在相邻的两个值之间补逗号（token 级状态机，完整跳过字符串字面量，
+  // 数字按整体 token 匹配，绝不劈开 "chapter-10" 或 10 这类内容）
+  current = insertMissingCommas(current)
+  attempt = tryParse(current)
+  if (attempt.ok) return attempt.value
+
+  // #5 键名归一（仅字符串外部）：全角引号 / 单引号键 / 无引号键 → 双引号键。
+  // 正文里的中文引号位于字符串内部，不会被改动。
+  const normalizedQuotes = replaceOutsideStrings(current, /[“”„]/g, '"')
+  const singleQuotedKeys = normalizedQuotes.replace(/(\{|,)\s*'([^'\\\n]+)'\s*:/g, '$1"$2":')
+  const doubleQuotedKeys = replaceOutsideStrings(
+    singleQuotedKeys,
+    /(\{|,)\s*([A-Za-z_$\u4e00-\u9fa5][\w$\u4e00-\u9fa5-]*)\s*:/g,
+    '$1"$2":',
+  )
+  attempt = tryParse(doubleQuotedKeys)
+  if (attempt.ok) return attempt.value
+
+  // #6 多对象拼接兜底：模型偶发输出 }{ 相邻的多个 JSON 对象（V8 对此报
+  // "Expected double-quoted property name"）。逐段解析顶层对象，
+  // 优先返回含 summary 的那个，否则返回第一个可解析对象。
+  const splitObject = parseLeadingCompleteObject(current)
+  if (splitObject) return splitObject
+
+  throw firstErr instanceof Error ? firstErr : new Error(String(firstErr))
+}
+
+/**
+ * 将文本切分为「JSON 字符串字面量」与「字符串外部」交替的片段，
+ * 供修复规则只作用于字符串外部，避免误伤正文内容。
+ */
+function splitJsonStringSegments(text: string): Array<{ isString: boolean; content: string }> {
+  const segments: Array<{ isString: boolean; content: string }> = []
+  let buf = ""
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (inString) {
+      buf += char
+      if (escaped) {
+        escaped = false
+      } else if (char === "\\") {
+        escaped = true
+      } else if (char === '"') {
+        segments.push({ isString: true, content: buf })
+        buf = ""
+        inString = false
+      }
+      continue
+    }
+    if (char === '"') {
+      if (buf) segments.push({ isString: false, content: buf })
+      buf = char
+      inString = true
+      continue
+    }
+    buf += char
+  }
+  if (buf) segments.push({ isString: inString, content: buf })
+  return segments
+}
+
+/** 只对字符串字面量之外的片段应用正则替换。 */
+function replaceOutsideStrings(text: string, pattern: RegExp, replacement: string): string {
+  return splitJsonStringSegments(text)
+    .map((seg) => (seg.isString ? seg.content : seg.content.replace(pattern, replacement)))
+    .join("")
+}
+
+/**
+ * 以 token 级状态机在字符串外部补插缺失逗号（值后紧跟新值/新键的场景）。
+ * 与正则方案不同：完整跳过字符串字面量、数字按整体匹配，
+ * 不会把 "chapter-10" 改成 "chapter-10, "，也不会把 10 劈成 1, 0。
+ */
+function insertMissingCommas(text: string): string {
+  let out = ""
+  let i = 0
+  type TokenKind = "none" | "open" | "close" | "colon" | "comma" | "value"
+  let last: TokenKind = "none"
+  const numberRe = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/
+  const literalRe = /^(?:true|false|null)/
+
+  while (i < text.length) {
+    const char = text[i]
+    if (char === "}" || char === "]") {
+      out += char
+      i++
+      last = "close"
+      continue
+    }
+    if (/\s/.test(char)) {
+      // 空白直接透传，不改变 token 状态（否则会吞掉跨空白的缺逗号判断）
+      out += char
+      i++
+      continue
+    }
+    let token = ""
+    let nextLast: TokenKind = "none"
+    if (char === '"') {
+      // 整体拷贝字符串字面量（clean 阶段已保证字符串内引号均已转义）
+      let j = i + 1
+      let escaped = false
+      while (j < text.length) {
+        const c = text[j]
+        if (escaped) escaped = false
+        else if (c === "\\") escaped = true
+        else if (c === '"') break
+        j++
+      }
+      token = text.slice(i, Math.min(j + 1, text.length))
+      nextLast = "value"
+      i = Math.min(j + 1, text.length)
+    } else if (char === "{" || char === "[") {
+      token = char
+      nextLast = "open"
+      i++
+    } else if (char === ":") {
+      token = char
+      nextLast = "colon"
+      i++
+    } else if (char === ",") {
+      token = char
+      nextLast = "comma"
+      i++
+    } else {
+      const rest = text.slice(i)
+      const numMatch = numberRe.exec(rest)
+      const litMatch = literalRe.exec(rest)
+      if (numMatch?.[0]) {
+        token = numMatch[0]
+        nextLast = "value"
+      } else if (litMatch?.[0]) {
+        token = litMatch[0]
+        nextLast = "value"
+      } else {
+        // 无法识别的字符：原样输出并复位状态，避免跨它误插逗号
+        out += char
+        i++
+        last = "none"
+        continue
+      }
+      i += token.length
+    }
+    // 值/闭括号之后紧跟新值或新容器 → 缺逗号（空白已透传，插单个 "," 即可）
+    if ((last === "value" || last === "close") && (nextLast === "value" || nextLast === "open")) {
+      out += ","
+    }
+    out += token
+    last = nextLast
+  }
+  return out
+}
+
+/**
+ * 从文本中按括号配对逐个提取完整的顶层 JSON 对象并解析。
+ * 用于修复模型把多个对象拼在一起输出的情况。
+ */
+function parseLeadingCompleteObject(text: string): unknown | null {
+  const candidates: Record<string, unknown>[] = []
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let start = -1
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === "\\") escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      continue
+    }
+    if (char === "{") {
+      if (depth === 0) start = i
+      depth++
+    } else if (char === "}") {
+      depth--
+      if (depth === 0 && start >= 0) {
+        try {
+          const parsed = JSON.parse(text.slice(start, i + 1))
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            candidates.push(parsed as Record<string, unknown>)
+          }
+        } catch { /* 跳过残缺对象 */ }
+        start = -1
+      }
+    }
+  }
+  const withSummary = candidates.find(
+    (candidate) => typeof candidate.summary === "string" && candidate.summary.trim().length > 0,
+  )
+  return withSummary ?? candidates[0] ?? null
+}
+
+/**
+ * 把提取失败的原始模型输出写入 .novel/logs/，便于定位 JSON 损坏的
+ * 具体形态（全角引号 / 单引号键 / 多对象拼接 / 截断等）。
+ * 写日志失败不影响主流程（返回 null）。
+ */
+async function writeIngestFailureLog(
+  projectPath: string,
+  payload: { chapterNumber: number; outputs: string[]; errors: unknown[] },
+): Promise<string | null> {
+  try {
+    const logDir = `${normalizePath(projectPath)}/.novel/logs`
+    await createDirectory(logDir)
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+    const logPath = `${logDir}/ingest-fail-${stamp}.txt`
+    const errorLines = payload.errors
+      .map((err, index) => `#${index + 1}: ${err instanceof Error ? err.message : String(err)}`)
+      .join("\n")
+    const outputSections = payload.outputs.map((output, index) =>
+      [`===== 模型输出 #${index + 1}（长度 ${output.length}） =====`, output || "（空）", ""].join("\n"),
+    )
+    const body = [
+      `时间: ${new Date().toISOString()}`,
+      `章节: 第${payload.chapterNumber}章`,
+      "错误:",
+      errorLines,
+      "",
+      ...outputSections,
+    ].join("\n")
+    await writeFileAtomic(logPath, body)
+    return logPath
+  } catch {
+    return null
   }
 }
 
-async function extractSnapshotWithLLM(
+async function extractSnapshotOnce(
   chapterNumber: number,
   chapterBody: string,
   llmConfig: LlmConfig,
+  rawOutputs: string[],
 ): Promise<ChapterSnapshot | null> {
   const outputLang = getOutputLanguage()
   const langReminder = buildLanguageReminder(outputLang)
@@ -702,13 +973,13 @@ ${chapterBody.slice(0, 8000)}
 注意：如果同一个人物在正文里有昵称、小名、旧名或全名，请把正式名放进 characters，把其他称呼放进 characterAliases，不要把同一人物拆成多个 characters。
 注意：characterDetails、locationDetails、organizationDetails、itemDetails、eventDetails 仅在章节中确实有相关信息时才填写；如果某个字段没有相关信息，直接省略该字段即可。`
 
+  let result = ""
   try {
     const messages: ChatMessage[] = [
       { role: "system", content: systemPrompt },
       { role: "user", content: userPrompt },
     ]
 
-    let result = ""
     let streamError: Error | null = null
     const callbacks: StreamCallbacks = {
       onToken: (token: string) => {
@@ -720,11 +991,32 @@ ${chapterBody.slice(0, 8000)}
       },
     }
 
-    await streamChat(llmConfig, messages, callbacks, AbortSignal.timeout(DEFAULT_LLM_REQUEST_TIMEOUT_MS))
+    await streamChat(
+      llmConfig,
+      messages,
+      callbacks,
+      AbortSignal.timeout(DEFAULT_LLM_REQUEST_TIMEOUT_MS),
+      { reasoning: { mode: "off" }, max_tokens: 8192 },
+    )
     if (streamError) throw streamError
 
-    const parsed = robustParseJson(result)
-    return normalizeChapterSnapshot({
+    let parsed: any
+    try {
+      parsed = robustParseJson(result)
+    } catch (parseErr) {
+      const msg = parseErr instanceof Error ? parseErr.message : String(parseErr)
+      const posMatch = /position (\d+)/.exec(msg)
+      const pos = posMatch?.[1]
+      console.error(
+        `[Chapter Ingest] 快照 JSON 解析失败（疑似模型输出被截断或含未转义引号）：输出长度=${result.length}` +
+          (pos ? `，错误位置=${pos}` : "") +
+          `。建议：提高提取模型 max_tokens 或关闭推理模式（设置→小说→提取模型）。\n原始模型输出：\n${result}`,
+        parseErr,
+      )
+      throw parseErr
+    }
+
+    const snapshot = normalizeChapterSnapshot({
       ...parsed,
       chapterId: parsed.chapterId || `chapter-${chapterNumber}`,
       chapterNumber: parsed.chapterNumber || chapterNumber,
@@ -736,9 +1028,52 @@ ${chapterBody.slice(0, 8000)}
       itemDetails: parsed.itemDetails || undefined,
       eventDetails: parsed.eventDetails || undefined,
     }, { chapterId: `chapter-${chapterNumber}`, chapterNumber })
+
+    if (!snapshot || !snapshot.summary) {
+      console.error(
+        `[Chapter Ingest] 快照 JSON 解析成功但缺少核心字段（chapterNumber/summary），输出长度=${result.length}。建议：提高提取模型 max_tokens 或关闭推理模式（设置→小说→提取模型）。`,
+      )
+      throw new Error("快照 JSON 缺少核心字段 chapterNumber/summary，可能模型输出不完整。")
+    }
+
+    return snapshot
   } catch (err) {
+    rawOutputs.push(result)
     console.error("[Chapter Ingest] Failed to extract snapshot:", err)
     throw err
+  }
+}
+
+export async function extractSnapshotWithLLM(
+  chapterNumber: number,
+  chapterBody: string,
+  llmConfig: LlmConfig,
+  diagnostics?: { projectPath?: string },
+): Promise<ChapterSnapshot | null> {
+  const rawOutputs: string[] = []
+  try {
+    return await extractSnapshotOnce(chapterNumber, chapterBody, llmConfig, rawOutputs)
+  } catch (firstErr) {
+    console.warn(
+      "[Chapter Ingest] 快照提取失败，自动重试一次:",
+      firstErr instanceof Error ? firstErr.message : firstErr,
+    )
+    try {
+      return await extractSnapshotOnce(chapterNumber, chapterBody, llmConfig, rawOutputs)
+    } catch (retryErr) {
+      console.error("[Chapter Ingest] Failed to extract snapshot (after retry):", retryErr)
+      const logPath = diagnostics?.projectPath
+        ? await writeIngestFailureLog(diagnostics.projectPath, {
+          chapterNumber,
+          outputs: rawOutputs,
+          errors: [firstErr, retryErr],
+        })
+        : null
+      const baseMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+      const modelLabel = llmConfig.model?.trim() ? `（提取模型：${llmConfig.model.trim()}）` : ""
+      const logLabel = logPath ? `。诊断日志：${logPath}` : ""
+      throw new Error(`${baseMsg}${modelLabel}${logLabel}`)
+    }
   }
 }
 

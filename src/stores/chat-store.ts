@@ -15,6 +15,20 @@ export interface MessageReference {
   path: string
 }
 
+export interface MessageContextReportItem {
+  title: string
+  status: "injected" | "missing" | "failed" | "truncated" | "not-injected" | "style"
+  detail?: string
+  chars?: number
+}
+
+export interface MessageContextReport {
+  title: string
+  items: MessageContextReportItem[]
+  humanWritingEnabled?: boolean
+  promptChars?: number
+}
+
 export interface DisplayMessage {
   id: string
   role: "user" | "assistant" | "system"
@@ -23,6 +37,7 @@ export interface DisplayMessage {
   conversationId: string
   taskLabel?: string
   references?: MessageReference[]  // pages cited in this response, saved at creation time
+  contextReport?: MessageContextReport
   discarded?: boolean
 }
 
@@ -35,6 +50,9 @@ interface ChatState {
   mode: "chat" | "ingest"
   ingestSource: string | null
   maxHistoryMessages: number
+  // 跨面板预填：章纲面板“去写正文”跳转时把细纲带入写作对话输入框，
+  // ChatPanel/ChatInput 挂载后消费并清空（内存态，不持久化）。
+  pendingInput: string | null
 
   // Conversation management
   createConversation: () => string
@@ -50,13 +68,14 @@ interface ChatState {
   setStreaming: (streaming: boolean) => void
   setStreamingContent: (content: string) => void
   appendStreamToken: (token: string) => void
-  finalizeStream: (content: string, references?: MessageReference[]) => void
+  finalizeStream: (content: string, references?: MessageReference[], contextReport?: MessageContextReport) => void
   setMode: (mode: ChatState["mode"]) => void
   setIngestSource: (path: string | null) => void
   clearMessages: () => void
   setMaxHistoryMessages: (n: number) => void
   removeLastAssistantMessage: () => void  // for regenerate: remove last assistant reply
   markLastAssistantDiscarded: () => void   // for novel draft discard
+  setPendingInput: (input: string | null) => void
 
   // Helpers
   getActiveMessages: () => DisplayMessage[]
@@ -82,6 +101,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   mode: "chat",
   ingestSource: null,
   maxHistoryMessages: 20,
+  pendingInput: null,
 
   createConversation: () => {
     const id = generateConversationId()
@@ -182,7 +202,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       streamingContent: state.streamingContent + token,
     })),
 
-  finalizeStream: (content, references) =>
+  finalizeStream: (content, references, contextReport) =>
     set((state) => {
       const { activeConversationId, conversations } = state
       if (!activeConversationId) {
@@ -199,6 +219,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         timestamp: Date.now(),
         conversationId: activeConversationId,
         references,
+        contextReport,
       }
 
       return {
@@ -254,6 +275,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ),
       }
     }),
+
+  setPendingInput: (input) => set({ pendingInput: input }),
 
   getActiveMessages: () => {
     const { messages, activeConversationId } = get()

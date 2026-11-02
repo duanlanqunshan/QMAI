@@ -61,65 +61,63 @@ export function ContentArea() {
   const novelMode = useWikiStore((s) => s.novelMode)
   const showWritingWorkspace = activeView === "wiki" || activeView === "trash"
 
-  let content = null
-  if (showWritingWorkspace) {
-    content = <WritingWorkspace />
-  } else {
+  let overlayContent: React.ReactNode = null
+  if (!showWritingWorkspace) {
     switch (activeView) {
       case "settings":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <SettingsView />
           </Suspense>
         )
         break
       case "sources":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <SourcesView />
           </Suspense>
         )
         break
       case "search":
-        content = <SearchView />
+        overlayContent = <SearchView />
         break
       case "soul":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <SoulView />
           </Suspense>
         )
         break
       case "lint":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             {novelMode ? <MemoryCenterView /> : <LintView />}
           </Suspense>
         )
         break
       case "graph":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <GraphView />
           </Suspense>
         )
         break
       case "reviewCenter":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <ReviewCenterView />
           </Suspense>
         )
         break
       case "materialImport":
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <MaterialImportView />
           </Suspense>
         )
         break
       default:
-        content = (
+        overlayContent = (
           <Suspense fallback={<LoadingView />}>
             <ChatPanel />
           </Suspense>
@@ -128,5 +126,19 @@ export function ContentArea() {
     }
   }
 
-  return <div className="h-full">{content}</div>
+  return (
+    <div className="relative h-full">
+      {/* WritingWorkspace 始终挂载，切到其他视图时用 CSS 隐藏而非卸载，
+          避免返回写作页时 activeTab/loadedFilePath 等本地状态丢失
+          (Bug fix: 进入模型设置后返回写作页面，左侧目录和正文区域变空) */}
+      <div className="h-full" style={{ display: showWritingWorkspace ? "block" : "none" }}>
+        <WritingWorkspace />
+      </div>
+      {overlayContent && (
+        <div className="absolute inset-0 h-full">
+          {overlayContent}
+        </div>
+      )}
+    </div>
+  )
 }

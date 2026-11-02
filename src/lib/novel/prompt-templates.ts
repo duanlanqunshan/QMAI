@@ -1,8 +1,10 @@
 import { buildLanguageDirective } from "@/lib/output-language"
+import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
 
 export const PROMPTS = {
   chapterGeneration: (contextPack: string, chapterGoal: string) =>
     [
+      buildHumanWritingDirective(),
       contextPack,
       "",
       "请根据以上上下文包和大纲，撰写以下章节：",
@@ -19,6 +21,7 @@ export const PROMPTS = {
 
   chapterContinuation: (contextPack: string, lastParagraph: string) =>
     [
+      buildHumanWritingDirective(),
       contextPack,
       "",
       "上一段内容：",
@@ -29,6 +32,7 @@ export const PROMPTS = {
 
   chapterRevision: (contextPack: string, originalContent: string, revisionNotes: string) =>
     [
+      buildHumanWritingDirective(),
       contextPack,
       "",
       "原始章节内容：",

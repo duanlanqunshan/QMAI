@@ -11,6 +11,84 @@ export interface PreviousChapterAnalysis {
   plotProgress: string
 }
 
+// ── 前情分析缓存 ──────────────────────────────────────────
+// 同一项目同一章节号重复跑深度写作时，前情分析（读前3章 + 调 LLM 分析）
+// 不应每次都重新跑。引入 LRU 缓存：键 = projectPath + chapterNumber +
+// analysisCount + 章节内容指纹；任一源章节被改写会让指纹变化、缓存失效。
+//
+// 没有 statFile 命令时退化用"内容长度 + 末尾 500 字"作为内容指纹：
+// 章节末尾改了/末尾没变但插入了大段都会触发失效；纯开头/中段重排只要不影响
+// 末尾 500 字长度也认为复用缓存即可（前情分析主要关心"上一章结尾" + 全章
+// 大致走向，写作过程极少会回过来改前几章开头中段）。
+//
+// 缓存只在本进程内有效（内存 Map），不持久化。
+// 上限 16 条足够覆盖常见"反复写第 N 章" 的反复迭代；多了也只会淘汰最旧条目。
+
+const MAX_CACHE_ENTRIES = 16
+const FINGERPRINT_TAIL_CHARS = 500
+
+interface CachedAnalysis {
+  fingerprint: string
+  text: string
+}
+
+const analysisCache = new Map<string, CachedAnalysis>()
+
+function makeCacheKey(projectPath: string, currentChapterNumber: number, analysisCount: number): string {
+  return `${projectPath}|${currentChapterNumber}|${analysisCount}`
+}
+
+async function buildFingerprint(
+  projectPath: string,
+  currentChapterNumber: number,
+  analysisCount: number,
+): Promise<string> {
+  // 用每章文件路径 + 内容长度 + 末尾 N 字符作为失效指纹；任意一章被改写
+  // 都会让指纹变化；纯开头改动不会触发失效但也不影响分析质量。
+  const parts: string[] = []
+  for (let i = Math.max(1, currentChapterNumber - analysisCount); i < currentChapterNumber; i++) {
+    try {
+      const results = await searchWiki(projectPath, `chapter_number:${i}`)
+      if (results.length > 0) {
+        const path = results[0].path
+        try {
+          const content = await readFile(path)
+          const tail = content.length > FINGERPRINT_TAIL_CHARS
+            ? content.slice(-FINGERPRINT_TAIL_CHARS)
+            : content
+          parts.push(`${path}#${content.length}#${tail.replace(/\s+/g, "")}`)
+        } catch {
+          parts.push(`${path}#unreadable`)
+        }
+      }
+    } catch {
+      // 忽略读取失败
+    }
+  }
+  return parts.join("|")
+}
+
+function touchCache(key: string, entry: CachedAnalysis): void {
+  // Map 的迭代顺序是插入顺序；删除再 set 即可把条目放回最末（最新）。
+  analysisCache.delete(key)
+  analysisCache.set(key, entry)
+  // 淘汰最旧条目
+  while (analysisCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = analysisCache.keys().next().value
+    if (oldestKey === undefined) break
+    analysisCache.delete(oldestKey)
+  }
+}
+
+export function clearPreviousChapterAnalysisCache(): void {
+  analysisCache.clear()
+}
+
+// 仅供测试使用：允许外部打探条目数以断言 LRU 行为。
+export function __getPreviousChapterAnalysisCacheSizeForTest(): number {
+  return analysisCache.size
+}
+
 /**
  * 读取并分析前几章的完整内容
  */
@@ -19,8 +97,19 @@ export async function analyzePreviousChapters(
   currentChapterNumber: number,
   llmConfig: LlmConfig,
   analysisCount: number = 3,
+  signal?: AbortSignal,
+  reasoning?: { mode: "off" | "low" | "medium" | "high" | "max" | "auto" | "custom"; budgetTokens?: number },
 ): Promise<string> {
   if (currentChapterNumber <= 1) return ""
+
+  const cacheKey = makeCacheKey(projectPath, currentChapterNumber, analysisCount)
+  const fingerprint = await buildFingerprint(projectPath, currentChapterNumber, analysisCount)
+
+  // 缓存命中：直接返回上一次的分析文本，跳过读全文 + LLM 调用（省下 60-90s）
+  const cached = analysisCache.get(cacheKey)
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.text
+  }
 
   const previousChapters: Array<{ number: number; content: string }> = []
 
@@ -55,10 +144,15 @@ export async function analyzePreviousChapters(
       onToken: (token) => { analysis += token },
       onDone: () => {},
       onError: () => {},
-    }
+    },
+    signal,
+    reasoning ? { reasoning } : undefined,
   )
 
-  return analysis.trim()
+  const trimmed = analysis.trim()
+  // 写回缓存；缓存命中时已经提前 return 不会走到这里。
+  touchCache(cacheKey, { fingerprint, text: trimmed })
+  return trimmed
 }
 
 function buildPreviousChaptersAnalysisPrompt(

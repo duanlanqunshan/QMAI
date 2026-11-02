@@ -64,10 +64,62 @@ function WritingTextarea({
   const [selection, setSelection] = useState<ChapterBodySelection | null>(null)
   const [toolbarPosition, setToolbarPosition] = useState<FloatingToolbarPosition | null>(null)
 
-  const savedSelectionStartRef = useRef<number | null>(null)
-  const savedSelectionEndRef = useRef<number | null>(null)
   const savedScrollTopRef = useRef<number | null>(null)
   const savedScrollLeftRef = useRef<number | null>(null)
+  // 记录上一次内容长度,用于判断"整章大幅替换"(如从聊天面板保存远长于旧内容的新章)。
+  // 用首屏 body 长度初始化,避免挂载时因 textarea 聚焦导致被动 effect 提前返回、
+  // 基线未初始化而漏判替换。
+  const prevContentLenRef = useRef(initial.body.length)
+  // 标记需要进行"滚动到底部"重置(整章大幅替换时)
+  const pendingScrollResetRef = useRef(false)
+  // 标记本次挂载是否已执行过首次"聚焦+光标置末"，避免后续 value 变化重复触发
+  const initialFocusDoneRef = useRef(false)
+
+  const resize = useMemo(
+    () => () => {
+      const el = textareaRef.current
+      if (!el) return
+      // 不把真实编辑框设为 auto/0：临时塌缩会夹紧外层 scrollTop，
+      // 高度恢复后 WebView2 又把 caret 滚到视窗底部，造成删句时跳页。
+      const style = window.getComputedStyle(el)
+      const mirror = document.createElement("textarea")
+      const mirroredStyles = [
+        "boxSizing", "width", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+        "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontFamily", "fontSize", "fontStyle",
+        "fontWeight", "fontStretch", "fontVariant", "fontFeatureSettings", "fontVariationSettings",
+        "fontKerning", "fontOpticalSizing", "lineHeight", "letterSpacing", "wordSpacing", "textIndent",
+        "textTransform", "textAlign", "direction", "whiteSpace", "wordBreak", "overflowWrap", "tabSize",
+      ] as const
+      for (const key of mirroredStyles) {
+        mirror.style[key] = style[key]
+      }
+      Object.assign(mirror.style, {
+        position: "fixed",
+        left: "-9999px",
+        top: "0",
+        height: "0",
+        minHeight: "0",
+        maxHeight: "none",
+        visibility: "hidden",
+        pointerEvents: "none",
+        overflow: "hidden",
+      })
+      mirror.setAttribute("aria-hidden", "true")
+      mirror.tabIndex = -1
+      mirror.readOnly = true
+      mirror.wrap = el.wrap
+      mirror.value = el.value
+      document.body.appendChild(mirror)
+      try {
+        const height = `${mirror.scrollHeight}px`
+        if (el.style.height !== height) el.style.height = height
+      } finally {
+        mirror.remove()
+      }
+      // 不恢复旧滚动位置或选区，保留正常的 caret 跟随和用户主动滚动。
+    },
+    [],
+  )
 
   const notifyDirty = useCallback((dirty: boolean) => {
     onDirtyChange?.(dirty)
@@ -77,6 +129,8 @@ function WritingTextarea({
     const current = textareaRef.current?.value ?? value
     const h = heading
     const markdown = h ? `# ${h}\n\n${current}` : current
+    // 保存后两个 ref 都同步到本地最新值，dirty 清空，允许后续外部 content 正常同步
+    previousBodyRef.current = current
     lastSavedBodyRef.current = current
     notifyDirty(false)
     if (manualSave) {
@@ -92,20 +146,44 @@ function WritingTextarea({
   }, [flushNow, registerFlush])
 
   useEffect(() => {
-    const { heading: h, body: b } = splitChapterHeading(content)
+    // 如果用户当前正在 textarea 中打字，绝对不要用外部 content 覆盖本地状态，
+    // 这样可以彻底防止打字时光标跳位或内容被重置。
     if (document.activeElement === textareaRef.current) {
+      return
+    }
+
+    const { heading: h, body: b } = splitChapterHeading(content)
+    const hasUnsavedLocalEdits = manualSave && previousBodyRef.current !== lastSavedBodyRef.current
+    if (hasUnsavedLocalEdits) {
       previousBodyRef.current = b
-      // manualSave 模式下：用户正在编辑，外部 content 的更新一律忽略，
-      // 避免回写导致 textarea 重渲染、光标跳动
+      setHeading(h)
       if (manualSave) return
     }
 
     const el = textareaRef.current
+    // 仅真正接受的外部整章替换才滚到底部。本地手动保存的回写与
+    // 编辑框中的正文一致，不能把重置标记留到用户下一次输入时执行。
+    const prevLen = prevContentLenRef.current
+    const isBigReplacement =
+      b !== el?.value &&
+      prevLen > 0 &&
+      Math.abs(b.length - prevLen) > Math.max(500, (b.length + prevLen) * 0.3)
+    prevContentLenRef.current = b.length
+    if (isBigReplacement) {
+      pendingScrollResetRef.current = true
+      savedScrollTopRef.current = null
+      savedScrollLeftRef.current = null
+    }
+
     if (el) {
-      savedSelectionStartRef.current = el.selectionStart
-      savedSelectionEndRef.current = el.selectionEnd
-      savedScrollTopRef.current = el.scrollTop
-      savedScrollLeftRef.current = el.scrollLeft
+      // 只保留滚动位置，不恢复 caret：外部内容一旦变化，旧的绝对字符索引已失效，
+      // 把旧 selectionStart/End 回放到新文本正是"光标跳乱"的直接根因。
+      // caret 交给浏览器/用户重新聚焦时自然落定。
+      const container = el.closest(".immersive-scroll-container")
+      if (container) {
+        savedScrollTopRef.current = container.scrollTop
+        savedScrollLeftRef.current = container.scrollLeft
+      }
     }
 
     previousBodyRef.current = b
@@ -121,29 +199,45 @@ function WritingTextarea({
     const el = textareaRef.current
     if (!el) return
 
+    // 整章大幅替换(由被动 effect 标记):直接滚动到底部,让用户看到刚写入
+    // 内容的结尾,新内容尾部不再被遮。小幅同步仍走下方逻辑保留滚动位置。
+    if (pendingScrollResetRef.current) {
+      pendingScrollResetRef.current = false
+      savedScrollTopRef.current = null
+      savedScrollLeftRef.current = null
+      const container = el.closest(".immersive-scroll-container")
+      if (container) {
+        // 关键:先 resize() 把 textarea 撑到新内容的最终高度,容器 scrollHeight
+        // 才正确,再滚到底部;否则会停在"尚未撑高"时的旧底部,新内容尾部仍被遮
+        // (表现为末尾还差两行看不见)。
+        resize()
+        container.scrollTop = Number.MAX_SAFE_INTEGER
+      }
+      return
+    }
+
     if (savedScrollTopRef.current !== null) {
-      const start = savedSelectionStartRef.current
-      const end = savedSelectionEndRef.current
       const scrollTop = savedScrollTopRef.current
       const scrollLeft = savedScrollLeftRef.current
 
       // 重置记录
-      savedSelectionStartRef.current = null
-      savedSelectionEndRef.current = null
       savedScrollTopRef.current = null
       savedScrollLeftRef.current = null
 
-      if (start !== null && end !== null) {
-        el.setSelectionRange(start, end)
+      // 外部内容已变化，旧 selection offset 不可复用。
+      const container = el.closest(".immersive-scroll-container")
+      if (container && document.activeElement !== el) {
+        if (scrollTop !== null) {
+          container.scrollTop = scrollTop
+        }
+        if (scrollLeft !== null) {
+          container.scrollLeft = scrollLeft
+        }
       }
-      if (scrollTop !== null) {
-        el.scrollTop = scrollTop
-      }
-      if (scrollLeft !== null) {
-        el.scrollLeft = scrollLeft
-      }
-    } else if (autoFocus && document.activeElement !== el) {
-      // 首次加载或聚焦时
+    } else if (autoFocus && !initialFocusDoneRef.current && document.activeElement !== el) {
+      // 仅在本次挂载首次执行一次"聚焦并光标置末"，避免用户每次输入/删除后
+      // 因 value 变化触发本 effect，把光标强行跳到文末（"跳位置"根因）。
+      initialFocusDoneRef.current = true
       el.focus()
       const caret = el.value.length
       el.setSelectionRange(caret, caret)
@@ -154,17 +248,7 @@ function WritingTextarea({
     onSave(h ? `# ${h}\n\n${b}` : b)
   }, [onSave])
 
-  const resize = useMemo(
-    () => () => {
-      const el = textareaRef.current
-      if (!el) return
-      el.style.height = "auto"
-      el.style.height = `${el.scrollHeight}px`
-    },
-    [],
-  )
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     resize()
   }, [value, resize])
 
@@ -196,6 +280,22 @@ function WritingTextarea({
     return () => {
       if (frame !== null) cancelAnimationFrame(frame)
       observer.disconnect()
+    }
+  }, [resize])
+
+  useEffect(() => {
+    const doc = document as Document & { fonts?: { ready: Promise<unknown> } }
+    let cancelled = false
+    if (doc.fonts?.ready) {
+      doc.fonts.ready.then(() => {
+        if (!cancelled) resize()
+      })
+    }
+    const onLoad = () => resize()
+    window.addEventListener("load", onLoad)
+    return () => {
+      cancelled = true
+      window.removeEventListener("load", onLoad)
     }
   }, [resize])
 
@@ -309,6 +409,8 @@ function WritingTextarea({
           setSelection(null)
           setToolbarPosition(null)
           if (manualSave) {
+            // 跟踪本地最新 body，使"外部 content 更新时是否存在未保存改动"判断生效
+            previousBodyRef.current = next
             notifyDirty(next !== lastSavedBodyRef.current)
           } else {
             rebuild(heading, next)
@@ -328,26 +430,44 @@ function WritingTextarea({
           }, 0)
         }}
         onKeyDown={(e) => {
-          if (e.key !== "Enter") return
+          if (e.key !== "Enter" || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
           e.preventDefault()
           const target = e.currentTarget
           const start = target.selectionStart
           const end = target.selectionEnd
-          const next = `${value.slice(0, start)}\n　　${value.slice(end)}`
+          const container = target.closest(".immersive-scroll-container")
+          const scrollTopBeforeInput = container?.scrollTop
+          // 原生 API 同步修改正文并把 caret 放在新行，避免等待下一帧时
+          // 用户的新输入先落到文末；React 随后的同值回写也不会重置选区。
+          target.setRangeText("\n　　", start, end, "end")
+          const next = target.value
           setValue(next)
           if (manualSave) {
+            previousBodyRef.current = next
             notifyDirty(next !== lastSavedBodyRef.current)
           } else {
             rebuild(heading, next)
           }
           requestAnimationFrame(() => {
-            const caret = start + 3
-            target.selectionStart = caret
-            target.selectionEnd = caret
+            if (document.activeElement !== target) return
             resize()
+            // 用户或浏览器已经调整了视窗时，不覆盖那次滚动。
+            if (!container || scrollTopBeforeInput === undefined || Math.abs(container.scrollTop - scrollTopBeforeInput) > 1) return
+            const caret = target.selectionEnd
+            const position = getTextareaSelectionToolbarPosition(target, caret, caret)
+            if (!position) return
+            const bounds = container.getBoundingClientRect()
+            const lineHeight = Number.parseFloat(window.getComputedStyle(target).lineHeight) || 32
+            const caretTop = position.top + 8 // 工具条定位扣除了 8px 间距，还原 caret 行坐标。
+            const caretBottom = caretTop + lineHeight
+            if (caretBottom > bounds.bottom) {
+              container.scrollTop += caretBottom - bounds.bottom
+            } else if (caretTop < bounds.top) {
+              container.scrollTop -= bounds.top - caretTop
+            }
           })
         }}
-        className="w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-lg leading-8 text-foreground outline-none"
+        className="w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-lg leading-8 text-foreground outline-none shrink-0"
         style={{ 
           fontFamily: "inherit",
           minHeight: "100%",
@@ -486,9 +606,10 @@ export function WikiEditor({
         </div>
       ) : (
         immersiveWriting ? (
-          <div className="immersive-scroll-container flex h-full w-full flex-col overflow-auto" style={{ 
+          <div className="immersive-scroll-container flex h-full w-full flex-col overflow-auto" style={{
             scrollbarWidth: "thin",
-            scrollbarColor: "oklch(0.75 0 0) transparent"
+            scrollbarColor: "oklch(0.75 0 0) transparent",
+            overflowAnchor: "none",
           }}>
             <style>{`
               .immersive-scroll-container::-webkit-scrollbar {
@@ -505,7 +626,7 @@ export function WikiEditor({
                 background: oklch(0.65 0 0);
               }
             `}</style>
-            <div className="mx-auto w-full max-w-4xl flex-col px-8 py-10">
+            <div className="mx-auto w-full max-w-4xl px-8 pt-10 shrink-0">
               <WritingTextarea
                 content={body}
                 onSave={handleSave}
@@ -519,6 +640,7 @@ export function WikiEditor({
                 onDirtyChange={onDirtyChange}
               />
             </div>
+            <div style={{ height: 80 }} className="shrink-0" aria-hidden />
           </div>
         ) : (
           <MilkdownProvider>

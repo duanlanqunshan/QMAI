@@ -91,6 +91,67 @@ export async function findChapterFileByNumber(projectPath: string, chapterNumber
   return null
 }
 
+/**
+ * 按章节号在 `wiki/outlines/章节细纲/` 下查找对应的细纲文件路径。
+ * 细纲文件命名规律：`NNN-第N章-标题.md`（AI 拆分导入）或 `<源文件名>.md`（手动导入）。
+ * 识别方式：先匹配文件名中的 `第N章`，fallback 读 frontmatter `chapter_number`，再 fallback 读 frontmatter `title` 里提取章号。
+ */
+export async function findChapterOutlineFileByNumber(projectPath: string, chapterNumber: number): Promise<string | null> {
+  try {
+    const tree = await listDirectory(`${projectPath}/wiki/outlines/章节细纲`)
+    const files = flattenMdFiles(tree)
+    for (const file of files) {
+      const byName = extractChapterNumber(file.name.replace(/\.md$/, ""))
+      if (byName === chapterNumber) return file.path
+      try {
+        const content = await readFile(file.path)
+        const byFrontmatter = content.match(/^chapter_number:\s*(\d+)\s*$/m)
+        if (byFrontmatter?.[1] && Number.parseInt(byFrontmatter[1], 10) === chapterNumber) {
+          return file.path
+        }
+        const titleMatch = content.match(/^title:\s*["']?(.+?)["']?\s*$/m)
+        const byTitle = titleMatch?.[1] ? extractChapterNumber(titleMatch[1]) : null
+        if (byTitle === chapterNumber) return file.path
+        const heading = content.match(new RegExp(`^#\\s*(第\\s*${chapterNumber}\\s*[章节回].*)$`, "m"))
+        if (heading?.[1]) return file.path
+      } catch {
+        // ignore unreadable outline file
+      }
+    }
+  } catch {
+    // outline dir may not exist yet
+  }
+  return null
+}
+
+/**
+ * 按章节号读取章节细纲的标题。
+ * 优先级：
+ *   1. 细纲文件 frontmatter `title:` 字段
+ *   2. 细纲文件正文首行 `# 标题`
+ *   3. fallback `第${chapterNumber}章`
+ */
+export async function readChapterOutlineTitle(projectPath: string, chapterNumber: number): Promise<string> {
+  const fallback = `第${chapterNumber}章`
+  try {
+    const outlinePath = await findChapterOutlineFileByNumber(projectPath, chapterNumber)
+    if (!outlinePath) return fallback
+    const content = await readFile(outlinePath)
+    // 1. 优先匹配集合细纲中带目标章节号的 heading。
+    const chapterHeading = content.match(new RegExp(`^#\\s*(第\\s*${chapterNumber}\\s*[章节回].*)$`, "m"))
+    if (chapterHeading?.[1]) return chapterHeading[1].trim()
+    // 2. 单章细纲使用 frontmatter title。
+    const titleMatch = content.match(/^title:\s*["']?(.+?)["']?\s*$/m)
+    if (titleMatch?.[1] && extractChapterNumber(titleMatch[1]) === chapterNumber) return titleMatch[1].trim()
+    // 3. 单章细纲正文首行 # 标题。
+    const headingMatch = content.match(/^#\s+(.+)$/m)
+    if (headingMatch?.[1]) return headingMatch[1].trim()
+    return fallback
+  } catch {
+    return fallback
+  }
+}
+
 export interface ResolveTargetChapterNumberForChatInput {
   projectPath: string
   userRequest: string

@@ -12,6 +12,8 @@ export interface ContextLoadContext {
   chapterNumber?: number
   selectedFile?: string | null
   selectedFrontmatter?: Record<string, string | string[]> | null
+  /** 本章实体范围（P2-9，按需裁剪人物/地点/势力/能力资料）。 */
+  entityScope?: import("./entity-scope").EntityScope
   config: {
     recentSummaryWindow: number
     searchTopK: number
@@ -128,6 +130,7 @@ export class DataSourceRegistry {
       terminologyGuard: "",
       relatedSettings: "",
       canonRules: "",
+      characterBios: "",
       writingStyle: "",
       searchResults: "",
       graphSearchResults: "",

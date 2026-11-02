@@ -1,4 +1,4 @@
-import { useRef, useState, useCallback, type ReactNode } from "react"
+import { useRef, useState, useCallback, useEffect, type ReactNode } from "react"
 import { Send, Square } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { isImeComposing } from "@/lib/keyboard-utils"
@@ -15,6 +15,10 @@ interface ChatInputProps {
   placeholder?: string
   leadingControls?: ReactNode
   footerControls?: ReactNode
+  // 跨面板预填：外部（如章纲面板“去写正文”）把文本带入输入框，
+  // 变化时填入并回调清空（消费后置 null/undefined 避免重复注入）。
+  prefill?: string
+  onPrefillConsumed?: () => void
 }
 
 function resolveResizePanelHeight(root: HTMLDivElement | null): number {
@@ -28,11 +32,18 @@ function resolveResizePanelHeight(root: HTMLDivElement | null): number {
   return panelHeight
 }
 
-export function ChatInput({ onSend, onStop, isStreaming, placeholder, leadingControls, footerControls }: ChatInputProps) {
+export function ChatInput({ onSend, onStop, isStreaming, placeholder, leadingControls, footerControls, prefill, onPrefillConsumed }: ChatInputProps) {
   const [value, setValue] = useState("")
   const [inputHeight, setInputHeight] = useState(DEFAULT_RESIZABLE_INPUT_HEIGHT)
   const rootRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  // 消费外部预填：填入输入框后立即回调清空，保证下一次同样的预填也能触发
+  useEffect(() => {
+    if (typeof prefill !== "string") return
+    setValue(prefill)
+    onPrefillConsumed?.()
+  }, [prefill, onPrefillConsumed])
 
   const getResizeBounds = useCallback(() => {
     const panelHeight = resolveResizePanelHeight(rootRef.current)

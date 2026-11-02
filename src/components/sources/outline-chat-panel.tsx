@@ -1,5 +1,5 @@
 import { useRef, useCallback, useEffect, useMemo } from "react"
-import { X, Save, Copy, RefreshCw, FileText, Plus, Trash2 } from "lucide-react"
+import { X, Save, Copy, RefreshCw, FileText, Plus, Trash2, PenLine } from "lucide-react"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useOutlineChatStore, type OutlineChatMessage } from "@/stores/outline-chat-store"
 import { normalizePath } from "@/lib/path-utils"
@@ -14,10 +14,59 @@ import { OUTLINE_SECTION_GENERATION_CONFIGS } from "@/lib/novel/outline-generati
 import { prepareOutlineSaveDraft } from "@/lib/outline-save"
 import { resolveUserVisibleReasoning } from "@/lib/user-visible-reasoning"
 import { runDeepOutlineGeneration } from "@/lib/novel/deep-outline-generation"
+import { resolveNovelModel } from "@/lib/novel/model-resolver"
 import { createDeepThinkingStreamRenderer } from "@/lib/deep-thinking-stream"
 import { ChatInput } from "@/components/chat/chat-input"
 import { readSelectedChapterNumberForFile } from "@/lib/novel/chapter-utils"
-import { readChapterOutlineContent } from "@/lib/novel/context-engine"
+import { isProseChapterRequestInOutlinePanel } from "@/lib/novel/task-router"
+import { buildOutlineAssistantContext, readChapterOutlineContent, type ContextPackReport } from "@/lib/novel/context-engine"
+import { loadCustomDeAiSkill } from "@/lib/novel/de-ai-adapter"
+import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
+import { computeContextBudget } from "@/lib/context-budget"
+import { useChatStore, type MessageContextReport, type MessageContextReportItem } from "@/stores/chat-store"
+
+// 章纲面板收到正文请求时的固定引导：该面板只产出大纲类内容，
+// 不再静默生成一份细纲让用户误以为是正文（“要正文却得到细纲”的困惑来源）。
+const OUTLINE_PANEL_PROSE_GUIDANCE = [
+  "这里是「章纲对话」面板，只能生成和完善大纲类内容（总大纲、分卷大纲、章节细纲等），不会输出章节正文。",
+  "",
+  "你的请求看起来是要写章节正文。请切换到「写作对话」面板发送同样的请求（例如“根据细纲写第1章”），写作对话会基于章纲与上下文生成正文；开启“深度写作”后会走 任务书 → 初稿 → 审稿 → 修订 的完整流程。",
+].join("\n")
+
+// 章纲面板生成出“章节细纲”类内容后的尾部引导：细纲是正文的原材料，
+// 用户常常止步于此以为拿到了正文，所以要明确指出下一步去哪里、怎么发请求。
+const OUTLINE_PANEL_OUTLINE_DONE_HINT = [
+  "",
+  "---",
+  "📝 以上是**章节细纲**（不是正文）。要把它变成正文，请到「写作对话」面板发送“根据以上细纲写第X章正文”——可点击下方“去写正文”按钮一键跳转，细纲会自动带入输入框。",
+].join("\n")
+
+// 判断章纲面板的输出是否形似“章节细纲”（而非总大纲/普通问答）：
+// 命中任一章节级信号词且内容有一定篇幅才判定，避免在每次总大纲生成后都追加提示。
+function looksLikeChapterOutline(content: string): boolean {
+  if (!content || content.length < 200) return false
+  const head = content.slice(0, 2000)
+  return /(章节细纲|本章功能|场景序列|本章目标|本章冲突|伏笔推进|信息密度)/.test(head)
+}
+
+// 章纲生成的失败必须可见：此前两处 catch {} 会静默吞掉 streamChat 的错误，
+// 表现为"材料报告显示完就秒断、没有任何提示"。
+function describeOutlineGenerationError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim()
+  if (typeof error === "string" && error.trim()) return error.trim()
+  if (error && typeof error === "object") {
+    const text = String((error as { message?: unknown }).message ?? "").trim()
+    if (text) return text
+  }
+  return "未知错误（无错误详情）"
+}
+
+function outlineGenerationFailureNote(error: unknown, wasAborted: boolean): string {
+  if (wasAborted) return ""
+  const detail = describeOutlineGenerationError(error)
+  return `\n\n> ⚠️ **章纲生成中断**：${detail}\n>\n> 可检查模型设置（接口地址 / API Key / 模型 / 网络）后重试。`
+}
+
 import {
   buildWebResearchContext,
   collectWebResearch,
@@ -102,41 +151,96 @@ async function loadOutlineSectionPreview(
   }
 }
 
-async function loadOutlineContext(projectPath: string): Promise<{ context: string; sources: string[] }> {
-  const pp = normalizePath(projectPath)
-  const sections: string[] = []
+async function loadOutlineContext(projectPath: string, task: string, maxContextSize: number): Promise<{ context: string; sources: string[]; report: MessageContextReport }> {
+  const projectBudgetChars = getOutlineProjectContextBudget(maxContextSize)
+  let projectContext: { prompt: string; report: ContextPackReport }
+  try {
+    projectContext = await buildOutlineAssistantContext(projectPath, task, projectBudgetChars)
+  } catch {
+    projectContext = {
+      prompt: "",
+      report: {
+        title: "小说项目资料",
+        items: [{ title: "上下文包构建", status: "not-injected", chars: 0, detail: "项目资料加载失败" }],
+      },
+    }
+  }
+  const context = projectContext.prompt ? `## 小说项目资料\n\n${projectContext.prompt}` : ""
   const sources: string[] = []
+  const items: MessageContextReportItem[] = projectContext.report.items.map((item) => ({ ...item }))
+  if (projectContext.report.items.some((item) => item.status === "not-injected" || item.status === "truncated")) {
+    items.push({ title: "项目资料预算说明", status: "truncated", chars: 0, detail: `项目资料可用字符预算约 ${projectBudgetChars} 字；未注入的区块已按优先级裁剪。` })
+  }
+  sources.push(...items.filter((item) => item.status === "injected").map((item) => `小说项目资料：${item.title}`))
 
-  try {
-    const outlinesDir = `${pp}/wiki/outlines`
-    const tree = await listDirectory(outlinesDir)
-    for (const file of tree.slice(0, 10)) {
-      if (file.name.endsWith(".md")) {
-        try {
-          const content = await readFile(`${outlinesDir}/${file.name}`)
-          const trimmed = content.length > 3000 ? content.slice(0, 3000) + "\n...(已截断)" : content
-          sections.push(`【${file.name.replace(/\.md$/, "")}】\n${trimmed}`)
-          sources.push(`大纲: ${file.name.replace(/\.md$/, "")}`)
-        } catch { /* skip */ }
-      }
-    }
-  } catch { /* no outlines dir */ }
+  return {
+    context,
+    sources,
+    report: { title: "本轮章纲写作资料", items, promptChars: 0 },
+  }
+}
 
-  try {
-    const chaptersDir = `${pp}/wiki/chapters`
-    const tree = await listDirectory(chaptersDir)
-    const chapterFiles = tree.filter(f => f.name.endsWith(".md")).slice(-5)
-    for (const file of chapterFiles) {
-      try {
-        const content = await readFile(`${chaptersDir}/${file.name}`)
-        const preview = content.length > 1500 ? content.slice(0, 1500) + "\n...(已截断)" : content
-        sections.push(`【章节:${file.name.replace(/\.md$/, "")}】\n${preview}`)
-        sources.push(`章节: ${file.name.replace(/\.md$/, "")}`)
-      } catch { /* skip */ }
-    }
-  } catch { /* no chapters dir */ }
+function getOutlineProjectContextBudget(maxContextSize: number): number {
+  const budget = computeContextBudget(maxContextSize)
+  return Math.min(budget.pageBudget, budget.maxCtx - budget.responseReserve)
+}
 
-  return { context: sections.join("\n\n---\n\n"), sources }
+function buildOutlineConversationMessages(systemPrompt: string, historyMessages: ChatMessage[]): ChatMessage[] {
+  return [{ role: "system", content: systemPrompt }, ...historyMessages]
+}
+
+function fitOutlineConversationMessages(messages: ChatMessage[], characterBudget: number): ChatMessage[] {
+  if (characterBudget <= 0) return messages
+  const fitted = messages.map((message) => ({ ...message }))
+  const totalChars = () => fitted.reduce((sum, message) => sum + message.content.length, 0)
+  let overflow = totalChars() - characterBudget
+  if (overflow <= 0) return fitted
+
+  const history = fitted.slice(1)
+  for (let index = history.length - 1; index >= 0 && overflow > 0; index--) {
+    const message = history[index]
+    const removeChars = Math.min(message.content.length, overflow)
+    message.content = message.content.slice(0, message.content.length - removeChars)
+    overflow -= removeChars
+  }
+  if (overflow > 0 && fitted[0]) {
+    fitted[0].content = fitted[0].content.slice(0, Math.max(0, fitted[0].content.length - overflow))
+  }
+  return fitted
+}
+
+function buildOutlineStyleSection(customSkill: string | null): string {
+  return `\n\n${buildHumanWritingDirective(customSkill ?? undefined)}`
+}
+
+async function loadOutlineCustomInstruction(projectPath: string): Promise<string | null> {
+  return loadCustomDeAiSkill(projectPath)
+}
+
+function getDeepOutlinePromptBudget(maxContextSize: number): number {
+  const budget = computeContextBudget(maxContextSize)
+  return budget.maxCtx - budget.responseReserve
+}
+
+function getOutlineResearchBudget(maxContextSize: number, currentContextChars: number): number {
+  return Math.max(0, getDeepOutlinePromptBudget(maxContextSize) - currentContextChars)
+}
+
+function reportDeepOutlineStage(
+  report: MessageContextReport,
+  stage: "taskBrief" | "draft" | "selfCheck",
+  promptChars: number,
+  budgetChars: number | undefined,
+): void {
+  const stageName = stage === "taskBrief" ? "任务书" : stage === "draft" ? "正文草稿" : "自检"
+  const title = `深度章纲·${stageName}阶段`
+  const existing = report.items.find((item) => item.title === title)
+  const withinBudget = budgetChars === undefined || promptChars <= budgetChars
+  const item = existing ?? { title, status: "injected" as const, chars: promptChars, detail: "该阶段实际请求消息字数" }
+  item.status = withinBudget ? "injected" : "truncated"
+  item.chars = promptChars
+  item.detail = `该阶段实际请求消息字数${budgetChars === undefined ? "" : `；字符预算 ${budgetChars} 字${withinBudget ? "" : "，超出预算"}`}`
+  if (!existing) report.items.push(item)
 }
 
 async function getUniqueOutlinePath(outlinesDir: string, title: string): Promise<string> {
@@ -185,7 +289,7 @@ function OutlineThinkingBlock({ content, open }: { content: string; open: boolea
   )
 }
 
-function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, activeMessagesLength, copied, projectPath, onSaveAsOutline, onSaveAsChapterContent, onCopy, onRegenerate }: {
+function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, activeMessagesLength, copied, projectPath, onSaveAsOutline, onSaveAsChapterContent, onCopy, onRegenerate, onJumpToProseChat }: {
   msg: import("@/stores/outline-chat-store").OutlineChatMessage
   index: number
   isStreaming: boolean
@@ -197,6 +301,7 @@ function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, ac
   onSaveAsChapterContent?: (content: string) => Promise<void>
   onCopy: (content: string, id: string) => void
   onRegenerate: (index: number) => Promise<void>
+  onJumpToProseChat?: (content: string) => void
 }) {
   const [editApplied, setEditApplied] = useState(false)
   const [editResults, setEditResults] = useState<import("@/lib/novel/agent-tools").FileEditResult[]>([])
@@ -244,6 +349,17 @@ function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, ac
         />
       ) : null}
       {/* Sources */}
+      {msg.contextReport && !isStreaming ? (
+        <details className="mt-2 border-t pt-2">
+          <summary className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+            <FileText className="h-3 w-3" />
+            本轮材料报告（已注入 {msg.contextReport.items.filter((item) => item.status === "injected" || item.status === "style").length} 项 · 约 {msg.contextReport.promptChars ?? 0} 字）
+          </summary>
+          <ul className="mt-1 space-y-0.5 text-xs text-muted-foreground">
+            {msg.contextReport.items.map((item, index) => <li key={`${item.title}-${index}`}>• [{item.status === "injected" ? "已注入" : item.status === "style" ? "风格规则" : item.status === "truncated" ? "已裁剪" : item.status === "failed" ? "读取失败" : item.status === "missing" ? "未找到" : "未注入"}] {item.title}{item.chars ? `（${item.chars} 字）` : ""}{item.detail ? `：${item.detail}` : ""}</li>)}
+          </ul>
+        </details>
+      ) : null}
       {msg.sources && msg.sources.length > 0 && !isStreaming ? (
         <details className="mt-2 border-t pt-2">
           <summary className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
@@ -272,6 +388,11 @@ function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, ac
           <button onClick={() => void onRegenerate(index)} disabled={isStreaming} className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-50">
             <RefreshCw className="h-3 w-3" /> 重新生成
           </button>
+          {onJumpToProseChat && looksLikeChapterOutline(actionContent) && (
+            <button onClick={() => onJumpToProseChat(actionContent)} className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:bg-accent text-sky-600 dark:text-sky-400 border-sky-200 dark:border-sky-800" title="把细纲带入「写作对话」输入框并打开聊天栏，在那里生成正文">
+              <PenLine className="h-3 w-3" /> 去写正文
+            </button>
+          )}
         </div>
       ) : null}
     </>
@@ -281,7 +402,14 @@ function OutlineAssistantMessage({ msg, index, isStreaming, streamingContent, ac
 export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
   const project = useWikiStore((s) => s.project)
   const llmConfig = useWikiStore((s) => s.llmConfig)
+  const novelConfig = useWikiStore((s) => s.novelConfig)
   const selectedFile = useWikiStore((s) => s.selectedFile)
+  // 章纲生成归属"写作"任务：任务独立模型配置（provider/API Key/endpoint/model）开启时必须覆盖主 LLM，
+  // 关闭时回退主 LLM（或仅覆盖写作模型名）。此前直接用主 llmConfig，导致小说独立写作模型配置不生效。
+  const outlineLlmConfig = useMemo(
+    () => resolveNovelModel(llmConfig, novelConfig, "writing"),
+    [llmConfig, novelConfig],
+  )
 
   const conversations = useOutlineChatStore((s) => s.conversations)
   const activeConversationId = useOutlineChatStore((s) => s.activeConversationId)
@@ -354,7 +482,7 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
     if (!prompt) return
     if (!project) { showAlert("请先打开一个项目，才能使用大纲功能。"); return }
     if (isStreaming) return
-    if (!hasUsableLlm(llmConfig)) { showAlert("请先配置 LLM（API Key 和模型），才能生成大纲。"); return }
+    if (!hasUsableLlm(outlineLlmConfig)) { showAlert("请先配置 LLM 或小说写作任务的独立模型（API Key 和模型），才能生成大纲。"); return }
 
     let convId = activeConversationId
     if (!convId) {
@@ -363,14 +491,27 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
 
     const userMsg: OutlineChatMessage = { id: crypto.randomUUID(), role: "user", content: prompt }
     addMessage(convId, userMsg)
+
+    // 正文请求误入章纲面板：给明确引导，不调用模型，避免“要正文却得到细纲”。
+    if (isProseChapterRequestInOutlinePanel(prompt)) {
+      addMessage(convId, { id: crypto.randomUUID(), role: "assistant", content: OUTLINE_PANEL_PROSE_GUIDANCE, sources: [] })
+      return
+    }
+
     setIsStreaming(true)
     setStreamingContent("")
     userScrolledUpRef.current = false
 
+    let outlineSources: string[] = []
+    let actualReport: MessageContextReport | undefined
+    let generationStarted = false
+    // 供 catch 区分"用户主动停止"与真实失败；controller 本体仍留在 try 内。
+    let generationController: AbortController | null = null
     try {
-      const { context, sources } = await loadOutlineContext(project.path)
+      const { context, sources, report } = await loadOutlineContext(project.path, prompt, outlineLlmConfig.maxContextSize)
       let outlineContext = context
-      let outlineSources = [...sources]
+      outlineSources = [...sources]
+      const reportItems = [...report.items]
       if (shouldUseWebResearch(prompt)) {
         const webResearch = await collectWebResearch({
           text: prompt,
@@ -380,9 +521,33 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
         })
         const webResearchContext = buildWebResearchContext(webResearch)
         if (webResearchContext.markdown.trim()) {
-          outlineContext = [outlineContext, webResearchContext.markdown].filter(Boolean).join("\n\n---\n\n")
+          const researchHasContent = webResearch.searchResults.length > 0 || webResearch.importedDocuments.length > 0
+          const outlineSeparator = outlineContext ? "\n\n---\n\n" : ""
+          const researchMaxChars = getOutlineResearchBudget(outlineLlmConfig.maxContextSize, outlineContext.length + outlineSeparator.length)
+          const injectedResearch = webResearchContext.markdown.slice(0, researchMaxChars)
+          if (injectedResearch.trim()) {
+            outlineContext = `${outlineContext}${outlineSeparator}${injectedResearch}`
+            const isResearchClipped = injectedResearch.length < webResearchContext.markdown.length
+            reportItems.push({ title: "联网研究资料", status: isResearchClipped ? "truncated" : researchHasContent ? "injected" : "missing", chars: injectedResearch.length, detail: isResearchClipped ? "按项目资料之后的剩余模型上下文预算裁剪" : researchHasContent ? undefined : "仅加入说明文字，没有可用搜索结果或网页正文" })
+            outlineSources = [...outlineSources, ...webResearchContext.sources]
+          } else {
+            reportItems.push({ title: "联网研究资料", status: "truncated", chars: 0, detail: "模型上下文预算已由项目资料用完，联网资料未注入" })
+          }
+          reportItems.push(...webResearch.notes.map((note) => ({ title: "联网研究提示", status: "failed" as const, chars: 0, detail: note })))
+          if (webResearch.failedUrls.length) reportItems.push({ title: "联网研究页面读取", status: "failed", chars: 0, detail: `读取失败 ${webResearch.failedUrls.length} 个页面` })
+        } else {
+          reportItems.push({ title: "联网研究资料", status: "not-injected", chars: 0, detail: "联网研究未返回可注入正文" })
+          if (webResearch.notes.length > 0 || webResearch.failedUrls.length > 0) {
+            reportItems[reportItems.length - 1] = {
+              title: "联网研究资料",
+              status: "failed",
+              chars: 0,
+              detail: [...webResearch.notes, ...webResearch.failedUrls.map((url) => `读取失败：${url}`)].join("；"),
+            }
+          }
+          reportItems.push(...webResearch.notes.map((note) => ({ title: "联网研究提示", status: "failed" as const, chars: 0, detail: note })))
+          if (webResearch.failedUrls.length) reportItems.push({ title: "联网研究页面读取", status: "failed", chars: 0, detail: `读取失败 ${webResearch.failedUrls.length} 个页面` })
         }
-        outlineSources = [...outlineSources, ...webResearchContext.sources]
       }
       const allMsgs = [...(useOutlineChatStore.getState().conversations.find(c => c.id === convId)?.messages ?? [])]
 
@@ -400,6 +565,8 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
       }
 
       const historyMessages: ChatMessage[] = allMsgs.map(m => ({ role: m.role as "user" | "assistant", content: m.content }))
+      const requestMessages: ChatMessage[] = historyMessages
+      if (!reportItems.some((item) => item.title === "联网研究资料")) reportItems.push({ title: "联网研究资料", status: "not-injected", chars: 0, detail: "本轮没有可并入的联网研究正文" })
       let result = ""
       const appendToResult = (token: string) => {
         result += token
@@ -413,16 +580,38 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
       const appendThinkingBlock = (content: string) => updateDeepResult(deepStream.updateThinking(content))
       const controller = new AbortController()
       abortRef.current = controller
-
+      generationController = controller
       // Add placeholder assistant message
-      addMessage(convId, { id: crypto.randomUUID(), role: "assistant", content: "", sources: outlineSources })
+      if (hasEditIntent) {
+        reportItems.push({ title: "Agent 大纲文件内容", status: fileListStr.includes("暂无大纲文件") ? "missing" : "injected", chars: fileListStr.length, detail: fileListStr.includes("暂无大纲文件") ? "未读取到可供修改定位的文件正文" : undefined })
+        if (agentSuffix) reportItems.push({ title: "Agent 文件编辑规则", status: "style", chars: agentSuffix.length })
+      }
+      const qmQuaiPrompt = await loadOutlineCustomInstruction(project.path)
+      const humanWritingPrompt = buildHumanWritingDirective(qmQuaiPrompt ?? undefined)
+      const qmQuaiItem: MessageContextReportItem = qmQuaiPrompt
+        ? { title: "QM-QUAI 项目自定义规则", status: "injected", chars: qmQuaiPrompt.length, detail: "已并入 Human Writing 指令的「项目自定义写作规则」段" }
+        : { title: "QM-QUAI 项目自定义规则", status: "not-injected", chars: 0, detail: "本项目没有可用的自定义规则（de-ai-skill.txt 未创建或为空）" }
+      const humanWritingItem: MessageContextReportItem = { title: "Human Writing 写作风格规则", status: "injected", chars: humanWritingPrompt.length, detail: "Human Writing 常驻规则全量注入本轮 system prompt" }
+      reportItems.push(qmQuaiItem, humanWritingItem)
+      const outlineContextSection = outlineContext ? `\n\n以下是本轮实际加载的小说项目资料，以及（若本轮按用户要求检索）联网研究资料：\n\n${outlineContext}` : "\n\n本轮没有加载到可注入的小说项目资料或联网研究资料。"
+      const styleRuleSection = buildOutlineStyleSection(qmQuaiPrompt)
+      const standardSystemPrompt = `你是一个专业的小说大纲编辑助手。请根据用户的问题进行大纲相关的讨论和创作。${outlineContextSection}${styleRuleSection}${agentSuffix}${fileListStr}`
+      const deepSystemPrompt = `你是一个专业的小说大纲编辑助手。根据用户要求分阶段生成大纲。${outlineContextSection}${styleRuleSection}`
+      const deepPromptBudgetChars = getDeepOutlinePromptBudget(outlineLlmConfig.maxContextSize)
+      const initialActualMessages = hasEditIntent
+        ? fitOutlineConversationMessages(buildOutlineConversationMessages(standardSystemPrompt, requestMessages), getDeepOutlinePromptBudget(outlineLlmConfig.maxContextSize))
+        : []
+      const actualMessagesForReport = initialActualMessages
+      actualReport = {
+        ...report,
+        items: reportItems,
+        promptChars: hasEditIntent ? initialActualMessages.reduce((sum, message) => sum + message.content.length, 0) : 0,
+        humanWritingEnabled: true,
+      }
+      addMessage(convId, { id: crypto.randomUUID(), role: "assistant", content: "", sources: outlineSources, contextReport: actualReport })
 
       if (hasEditIntent) {
-        const systemPrompt = `你是一个专业的小说大纲编辑助手。以下是当前小说的大纲、章节内容和用户明确要求检索的网页资料，请根据用户的问题进行大纲相关的讨论和创作。\n\n${outlineContext}${agentSuffix}${fileListStr}`
-        const chatMessages: ChatMessage[] = [
-          { role: "system", content: systemPrompt },
-          ...historyMessages,
-        ]
+        const chatMessages = actualMessagesForReport
 
         let thinkingOpen = false
         const appendReasoning = (token: string) => {
@@ -439,7 +628,8 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
           appendToResult("</think>")
         }
 
-        await streamChat(llmConfig, chatMessages, {
+        generationStarted = true
+        await streamChat(outlineLlmConfig, chatMessages, {
           onToken: (token) => {
             closeReasoning()
             appendToResult(token)
@@ -448,43 +638,68 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
           onDone: () => {
             closeReasoning()
           },
-          onError: () => {
+          onError: (error) => {
             closeReasoning()
+            // 流式出错时 streamChat 正常返回、不抛异常，必须在这里把错误写进对话，
+            // 否则表现为"秒断且无提示"。
+            const detail = describeOutlineGenerationError(error)
+            appendToResult(`\n\n> ⚠️ **章纲生成中断**：${detail}\n>\n> 可检查模型设置（接口地址 / API Key / 模型 / 网络）后重试。`)
+            showAlert(`章纲生成中断：${detail}`)
           },
-        }, controller.signal, { reasoning: resolveUserVisibleReasoning(llmConfig.reasoning) })
+        }, controller.signal, { reasoning: resolveUserVisibleReasoning(outlineLlmConfig.reasoning) })
+        actualReport.promptChars = chatMessages.reduce((sum, message) => sum + message.content.length, 0)
       } else {
+        generationStarted = true
         await runDeepOutlineGeneration(
           {
-            llmConfig,
+            llmConfig: outlineLlmConfig,
             userRequest: prompt,
             context: outlineContext,
-            historyMessages,
+            historyMessages: requestMessages,
+            systemPrompt: deepSystemPrompt,
+            contextReport: `${actualReport.items.map((item) => `[${item.status}] ${item.title}${item.detail ? `：${item.detail}` : ""}`).join("\n")}`,
+            contextBudgetChars: deepPromptBudgetChars,
           },
           {
             onThinking: appendThinkingBlock,
             onFinalContent: (content) => updateDeepResult(deepStream.appendFinal(content)),
+            onPromptReport: (promptChars) => { if (actualReport) actualReport.promptChars = promptChars },
+            onStagePromptReport: (stage, promptChars) => {
+              if (!actualReport) return
+              reportDeepOutlineStage(actualReport, stage, promptChars, deepPromptBudgetChars)
+            },
+            onStagePromptBudgetReport: (stage, promptChars, budgetChars) => {
+              if (actualReport) reportDeepOutlineStage(actualReport, stage, promptChars, budgetChars)
+            },
           },
           undefined,
           controller.signal,
         )
       }
 
-      replaceLastAssistant(convId, result, outlineSources)
+      // 输出形似章节细纲时，在末尾追加“去写作对话写正文”的下一步引导
+      const finalContent = looksLikeChapterOutline(result) ? `${result}\n${OUTLINE_PANEL_OUTLINE_DONE_HINT}` : result
+      replaceLastAssistant(convId, finalContent, outlineSources, actualReport)
       setStreamingContent("")
-    } catch {
-      // If aborted, keep partial content
+    } catch (err) {
+      // 用户主动停止时保留已有内容、不打扰；真实失败必须提示（此前 catch {} 静默吞错）。
+      const wasAborted = generationController?.signal.aborted === true
+      const failureNote = outlineGenerationFailureNote(err, wasAborted)
       const partial = useOutlineChatStore.getState().streamingContent
       if (partial) {
-        replaceLastAssistant(convId!, partial)
+        replaceLastAssistant(convId!, `${partial}${failureNote}`, outlineSources, actualReport)
+      } else if (generationStarted && actualReport) {
+        replaceLastAssistant(convId!, failureNote.replace(/^\n\n/, ""), outlineSources, actualReport)
       } else {
         removeLastMessage(convId!)
       }
+      if (failureNote) showAlert(`章纲生成中断：${describeOutlineGenerationError(err)}`)
       setStreamingContent("")
     } finally {
       setIsStreaming(false)
       abortRef.current = null
     }
-  }, [project, isStreaming, llmConfig, activeConversationId, createConversation, addMessage, replaceLastAssistant, removeLastMessage, setIsStreaming, setStreamingContent, showAlert])
+  }, [project, isStreaming, outlineLlmConfig, activeConversationId, createConversation, addMessage, replaceLastAssistant, removeLastMessage, setIsStreaming, setStreamingContent, showAlert])
 
   const handleGenerateSection = useCallback((title: string, requestHint: string) => {
     void handleSend(`请继续生成「${title}」。${requestHint} 请基于已有大纲、章节内容和项目记忆直接输出该分项内容，结构清晰，可保存为大纲。`)
@@ -516,7 +731,7 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
 
   const handleRegenerate = useCallback(async (msgIndex: number) => {
     if (!project || isStreaming || !activeConversationId) return
-    if (!hasUsableLlm(llmConfig)) return
+    if (!hasUsableLlm(outlineLlmConfig)) return
 
     // Remove messages from msgIndex onwards
     const conv = useOutlineChatStore.getState().conversations.find(c => c.id === activeConversationId)
@@ -534,12 +749,47 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
     setStreamingContent("")
     userScrolledUpRef.current = false
 
+    let outlineSources: string[] = []
+    let finalReport: MessageContextReport | undefined
+    let generationController: AbortController | null = null
     try {
-      const { context, sources } = await loadOutlineContext(project.path)
-      const chatMessages: ChatMessage[] = [
-        ...targetMessages.map(m => ({ role: m.role as "user" | "assistant", content: m.content })),
-      ]
       const lastUserRequest = [...targetMessages].reverse().find((message) => message.role === "user")?.content ?? "请基于已有大纲重新生成。"
+      const { context, sources, report } = await loadOutlineContext(project.path, lastUserRequest, outlineLlmConfig.maxContextSize)
+      let outlineContext = context
+      let reportItems = [...report.items]
+      outlineSources = [...sources]
+      const qmQuaiPrompt = await loadOutlineCustomInstruction(project.path)
+      reportItems.push(qmQuaiPrompt
+        ? { title: "QM-QUAI 项目自定义规则", status: "injected", chars: qmQuaiPrompt.length, detail: "已并入 Human Writing 指令的「项目自定义写作规则」段，最终以各阶段预算及实际消息为准" }
+        : { title: "QM-QUAI 项目自定义规则", status: "not-injected", chars: 0, detail: "本项目没有可用的自定义规则（de-ai-skill.txt 未创建或为空）" })
+      if (shouldUseWebResearch(lastUserRequest)) {
+        const webResearch = await collectWebResearch({
+          text: lastUserRequest,
+          searchApiConfig: useWikiStore.getState().searchApiConfig,
+          maxSearchResults: 5,
+          maxImportedDocuments: 4,
+        })
+        const webResearchContext = buildWebResearchContext(webResearch)
+        const researchHasContent = webResearch.searchResults.length > 0 || webResearch.importedDocuments.length > 0
+        const remainingChars = getOutlineResearchBudget(outlineLlmConfig.maxContextSize, outlineContext.length + (outlineContext ? "\n\n---\n\n".length : 0))
+        const injectedResearch = webResearchContext.markdown.slice(0, remainingChars)
+        if (injectedResearch.trim()) {
+          outlineContext = [outlineContext, injectedResearch].filter(Boolean).join("\n\n---\n\n")
+          const isResearchClipped = injectedResearch.length < webResearchContext.markdown.length
+          reportItems.push({ title: "联网研究资料", status: isResearchClipped ? "truncated" : researchHasContent ? "injected" : "missing", chars: injectedResearch.length, detail: isResearchClipped ? "已加入阶段输入上下文，但各阶段仍会按请求预算裁剪" : researchHasContent ? "已加入阶段输入上下文" : "仅加入说明文字，没有可用搜索结果或网页正文" })
+          outlineSources = [...outlineSources, ...webResearchContext.sources]
+          reportItems.push(...webResearch.notes.map((note) => ({ title: "联网研究提示", status: "failed" as const, chars: 0, detail: note })))
+          if (webResearch.failedUrls.length) reportItems.push({ title: "联网研究页面读取", status: "failed", chars: 0, detail: `读取失败 ${webResearch.failedUrls.length} 个页面` })
+        } else {
+          reportItems.push({ title: "联网研究资料", status: webResearchContext.markdown.trim() ? "truncated" : webResearch.notes.length > 0 || webResearch.failedUrls.length > 0 ? "failed" : "missing", chars: 0, detail: webResearchContext.markdown.trim() ? "模型上下文预算无剩余空间" : [...webResearch.notes, ...webResearch.failedUrls.map((url) => `读取失败：${url}`)].join("；") || "本次检索没有返回可注入内容" })
+          reportItems.push(...webResearch.notes.map((note) => ({ title: "联网研究提示", status: "failed" as const, chars: 0, detail: note })))
+          if (webResearch.failedUrls.length) reportItems.push({ title: "联网研究页面读取", status: "failed", chars: 0, detail: `读取失败 ${webResearch.failedUrls.length} 个页面` })
+        }
+      }
+      if (!reportItems.some((item) => item.title === "联网研究资料")) {
+        reportItems.push({ title: "联网研究资料", status: "not-injected", chars: 0, detail: "本轮没有可并入的联网研究正文" })
+      }
+      const chatMessages: ChatMessage[] = targetMessages.map(m => ({ role: m.role as "user" | "assistant", content: m.content }))
 
       let result = ""
       const deepStream = createDeepThinkingStreamRenderer()
@@ -550,35 +800,63 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
       const appendThinkingBlock = (content: string) => updateDeepResult(deepStream.updateThinking(content))
       const controller = new AbortController()
       abortRef.current = controller
-
-      addMessage(activeConversationId, { id: crypto.randomUUID(), role: "assistant", content: "", sources })
+      generationController = controller
+      finalReport = { ...report, items: reportItems }
+      const outlineContextSection = outlineContext ? `\n\n以下是本轮实际加载的小说项目资料，以及（若本轮按用户要求检索）联网研究资料：\n\n${outlineContext}` : "\n\n本轮没有加载到可注入的小说项目资料或联网研究资料。"
+      const deepSystemPrompt = `你是一个专业的小说大纲编辑助手。根据用户要求分阶段生成大纲。${outlineContextSection}${buildOutlineStyleSection(qmQuaiPrompt)}`
+      const deepPromptBudgetChars = getDeepOutlinePromptBudget(outlineLlmConfig.maxContextSize)
+      finalReport.promptChars = deepSystemPrompt.length
+      const humanWritingDirective = buildHumanWritingDirective(qmQuaiPrompt ?? undefined)
+      const humanWritingItem: MessageContextReportItem = { title: "Human Writing 写作风格规则", status: "injected", chars: humanWritingDirective.length, detail: "Human Writing 常驻规则全量注入深度章纲各阶段 system prompt" }
+      if (!finalReport.items.some((item) => item.title === humanWritingItem.title)) finalReport.items.push(humanWritingItem)
+      finalReport.humanWritingEnabled = true
+      addMessage(activeConversationId, { id: crypto.randomUUID(), role: "assistant", content: "", sources: outlineSources, contextReport: finalReport })
 
       await runDeepOutlineGeneration(
         {
-          llmConfig,
+          llmConfig: outlineLlmConfig,
           userRequest: lastUserRequest,
-          context,
+          context: outlineContext,
           historyMessages: chatMessages,
+          systemPrompt: deepSystemPrompt,
+          contextReport: `${finalReport.items.map((item) => `[${item.status}] ${item.title}${item.detail ? `：${item.detail}` : ""}`).join("\n")}`,
+          contextBudgetChars: deepPromptBudgetChars,
         },
         {
           onThinking: appendThinkingBlock,
           onFinalContent: (content) => updateDeepResult(deepStream.appendFinal(content)),
+          onPromptReport: (promptChars) => { if (finalReport) finalReport.promptChars = promptChars },
+          onStagePromptReport: (stage, promptChars) => {
+            if (!finalReport) return
+            reportDeepOutlineStage(finalReport, stage, promptChars, deepPromptBudgetChars)
+          },
+          onStagePromptBudgetReport: (stage, promptChars, budgetChars) => {
+            if (finalReport) reportDeepOutlineStage(finalReport, stage, promptChars, budgetChars)
+          },
         },
         undefined,
         controller.signal,
       )
 
-      replaceLastAssistant(activeConversationId, result, sources)
+      // 同 handleSend：细纲类输出末尾追加“去写作对话写正文”引导
+      const regeneratedContent = looksLikeChapterOutline(result) ? `${result}\n${OUTLINE_PANEL_OUTLINE_DONE_HINT}` : result
+      replaceLastAssistant(activeConversationId, regeneratedContent, outlineSources, finalReport)
       setStreamingContent("")
-    } catch {
+    } catch (err) {
+      // 用户主动停止时保留已有内容；真实失败必须提示（此前 catch {} 静默吞错）。
+      const wasAborted = generationController?.signal.aborted === true
+      const failureNote = outlineGenerationFailureNote(err, wasAborted)
       const partial = useOutlineChatStore.getState().streamingContent
-      if (partial) replaceLastAssistant(activeConversationId, partial)
+      if (partial && finalReport) replaceLastAssistant(activeConversationId, `${partial}${failureNote}`, outlineSources, finalReport)
+      else if (finalReport) replaceLastAssistant(activeConversationId, failureNote.replace(/^\n\n/, ""), outlineSources, finalReport)
+      else replaceLastAssistant(activeConversationId, failureNote.replace(/^\n\n/, ""))
+      if (failureNote) showAlert(`章纲生成中断：${describeOutlineGenerationError(err)}`)
       setStreamingContent("")
     } finally {
       setIsStreaming(false)
       abortRef.current = null
     }
-  }, [project, isStreaming, llmConfig, activeConversationId, addMessage, replaceLastAssistant, setIsStreaming, setStreamingContent])
+  }, [project, isStreaming, outlineLlmConfig, activeConversationId, addMessage, replaceLastAssistant, setIsStreaming, setStreamingContent, showAlert])
 
   const handleCopy = useCallback((content: string, id: string) => {
     navigator.clipboard.writeText(content).then(() => {
@@ -640,6 +918,16 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
       setSaveStatus(`保存失败：${err instanceof Error ? err.message : String(err)}`)
     }
   }, [project, selectedFile])
+
+  // 跨面板跳转：把细纲带入「写作对话」输入框并打开聊天栏。
+  // ChatPanel 挂载在写作工作区的聊天 dock；若当前不在写作视图，预填内容会保留，
+  // 等用户回到写作视图、ChatPanel 挂载时自动消费。
+  const jumpToWritingChat = useCallback((outlineContent: string) => {
+    const trimmed = outlineContent.trim()
+    if (!trimmed) return
+    useChatStore.getState().setPendingInput(`请根据以下章节细纲生成正文：\n\n${trimmed}`)
+    useWikiStore.getState().setChatExpanded(true)
+  }, [])
 
   return (
     <div className="flex h-full flex-col border-border bg-background">
@@ -747,6 +1035,7 @@ export function OutlineChatPanel({ onClose }: { onClose?: () => void }) {
                   onSaveAsChapterContent={handleSaveAsChapterContent}
                   onCopy={handleCopy}
                   onRegenerate={handleRegenerate}
+                  onJumpToProseChat={jumpToWritingChat}
                 />
               ) : (
                 <span>{msg.content}</span>

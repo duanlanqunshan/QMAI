@@ -2,12 +2,14 @@ import { create } from "zustand"
 import { readFile, writeFile, createDirectory } from "@/commands/fs"
 import { normalizePath } from "@/lib/path-utils"
 import { useWikiStore } from "@/stores/wiki-store"
+import type { MessageContextReport } from "@/stores/chat-store"
 
 export interface OutlineChatMessage {
   id: string
   role: "user" | "assistant"
   content: string
   sources?: string[]
+  contextReport?: MessageContextReport
 }
 
 export interface OutlineChatConversation {
@@ -27,7 +29,7 @@ interface OutlineChatState {
   createConversation: () => string
   setActiveConversation: (id: string | null) => void
   addMessage: (convId: string, msg: OutlineChatMessage) => void
-  replaceLastAssistant: (convId: string, content: string, sources?: string[]) => void
+  replaceLastAssistant: (convId: string, content: string, sources?: string[], contextReport?: MessageContextReport) => void
   removeLastMessage: (convId: string) => void
   deleteConversation: (id: string) => void
   setStreamingContent: (content: string) => void
@@ -76,16 +78,16 @@ export const useOutlineChatStore = create<OutlineChatState>((set, get) => ({
     void get().saveToDisk()
   },
 
-  replaceLastAssistant: (convId, content, sources) => {
+  replaceLastAssistant: (convId, content, sources, contextReport) => {
     set((s) => ({
       conversations: s.conversations.map((c) => {
         if (c.id !== convId) return c
         const msgs = [...c.messages]
         const lastIdx = msgs.length - 1
         if (lastIdx >= 0 && msgs[lastIdx].role === "assistant") {
-          msgs[lastIdx] = { ...msgs[lastIdx], content, sources }
+          msgs[lastIdx] = { ...msgs[lastIdx], content, sources, contextReport }
         } else {
-          msgs.push({ id: crypto.randomUUID(), role: "assistant", content, sources })
+          msgs.push({ id: crypto.randomUUID(), role: "assistant", content, sources, contextReport })
         }
         const firstUser = msgs.find((m) => m.role === "user")
         const title = firstUser ? firstUser.content.slice(0, 20) + (firstUser.content.length > 20 ? "..." : "") : c.title

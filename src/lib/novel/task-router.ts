@@ -394,6 +394,48 @@ export function buildTaskDirective(route: TaskRouteResult): string {
   return `\n## 任务类型识别\n意图：${intentToLabel(route.intent)}（置信度 ${Math.round(route.confidence * 100)}%）\n指令：${directive}\n`
 }
 
+/**
+ * 章纲对话面板专用：判断请求是否在索要「章节正文」而不是大纲。
+ *
+ * 背景：章纲对话面板只产出大纲类内容。用户会把“根据细纲写第1章”这类
+ * 正文请求误发到该面板，面板此前会静默再生成一份细纲，造成“我要正文
+ * 却得到细纲”的困惑。命中此判定时，面板应给出引导而不是调用模型。
+ *
+ * 判定原则（保守：宁可不拦，也不能误拦合法的大纲请求）：
+ * 1. 输出目标是大纲类内容（“生成/细化/更新…细纲/大纲”）→ 不是正文请求；
+ * 2. 明确出现“正文/成文”目标词且伴随写作动词或依据短语 → 正文请求；
+ * 3. “根据/按照/依照/基于… + 大纲来源 + 写作动词”，且动词后紧跟的不是
+ *    大纲类目标词（如“根据细纲写第1章”“根据以下章纲写第1章”）→ 正文请求。
+ *    依据词与大纲来源间允许 ≤6 字填充；动词后出现“场景/分解/节拍”等
+ *    细纲产物词时视为大纲请求，不拦。
+ */
+export function isProseChapterRequestInOutlinePanel(text: string): boolean {
+  const compact = text.replace(/\s+/g, "")
+  if (!compact) return false
+
+  // 规则1：输出目标是大纲类内容 → 不是正文请求（优先判定，避免规则3误拦“根据大纲生成第1章细纲”）
+  if (/(生成|更新|细化|完善|整理|补全|输出|扩写)([^，。！？；]{0,8})(细纲|大纲|章纲)/.test(compact)) {
+    return false
+  }
+
+  // 规则2：明确出现“正文/成文”目标词
+  if (/(写|创作|生成|输出|续写|改写|重写|根据|按照|基于|结合)[^，。！？；]{0,10}(正文|成文)/.test(compact)) {
+    return true
+  }
+
+  // 规则3：依据大纲来源 + 写作动词，且动词后紧跟的不是大纲类目标词
+  // 依据词与大纲词之间允许 ≤6 字填充（“根据以下章纲”“依照上述细纲”“按照前面给出的总大纲”），
+  // 此前只认“现有/已有/这份/这个/以上/之前/前面”等固定前缀，“以下/上述”等常用措辞漏判。
+  if (!/(根据|按照|基于|结合|依照|参照|照着)[^，。！？；]{0,6}(总大纲|分卷大纲|章纲|细纲|大纲)/.test(compact)) {
+    return false
+  }
+  const verbMatch = compact.match(/(开始写|续写|写|创作|生成|撰写|扩写)/)
+  if (!verbMatch || verbMatch.index === undefined) return false
+  const afterVerb = compact.slice(verbMatch.index + verbMatch[0].length, verbMatch.index + verbMatch[0].length + 8)
+  // 动词后出现大纲类目标词（含“场景/分解/节拍”等细纲产物）→ 是大纲请求，不拦
+  return !/细纲|大纲|章纲|场景|分场|分卷|分解|节拍|结构|要点|梗概|情节/.test(afterVerb)
+}
+
 function intentToLabel(intent: NovelTaskIntent): string {
   const labels: Record<NovelTaskIntent, string> = {
     write_chapter: "章节生成",

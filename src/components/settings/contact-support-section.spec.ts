@@ -12,13 +12,13 @@ describe("settings contact support section", () => {
     expect(settingsViewSource).toContain("<ContactSupportSection")
   })
 
-  it("shows WeChat contact, WeChat pay, and Alipay pay images", () => {
+  it("shows donation channels only — the WeChat contact block is removed", () => {
     const sectionSource = readFileSync(sectionSourcePath, "utf8")
 
-    expect(sectionSource).toContain("wechat-contact.jpg")
-    expect(sectionSource).toContain("wechat-pay.jpg")
-    expect(sectionSource).toContain("alipay-pay.jpg")
-    expect(sectionSource).toContain("settings.sections.contactSupport.contact.title")
+    expect(sectionSource).not.toContain("wechat-contact.jpg")
+    expect(sectionSource).not.toContain("settings.sections.contactSupport.contact")
+    expect(sectionSource).toContain("wechat-pay.png")
+    expect(sectionSource).toContain("alipay-pay.png")
     expect(sectionSource).toContain("settings.sections.contactSupport.donation.title")
   })
 })

@@ -1077,6 +1077,36 @@ fn extract_odf_text(archive: &mut zip::ZipArchive<fs::File>) -> Result<String, S
 }
 
 #[tauri::command]
+pub async fn rename_path(source: String, destination: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_guarded("rename_path", || {
+            let source = resolve_project_storage_path(&source);
+            let destination = resolve_project_storage_path(&destination);
+            let from = Path::new(&source);
+            let to = Path::new(&destination);
+            if !from.exists() {
+                return Err("原文件或文件夹不存在，无法重命名。".to_string());
+            }
+            if to.exists() {
+                return Err("目标名称已存在，未覆盖任何文件。".to_string());
+            }
+            if from.is_dir() && to.starts_with(from) {
+                return Err("不能将文件夹移动到自身或子目录。".to_string());
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{e}"))?;
+            }
+            file_sync::mark_app_write_path(from);
+            file_sync::mark_app_write_path(to);
+            fs::rename(from, to).map_err(|e| format!("重命名失败：{e}"))?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("重命名任务失败：{e}"))?
+}
+
+#[tauri::command]
 pub async fn write_file(path: String, contents: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         run_guarded("write_file", || {

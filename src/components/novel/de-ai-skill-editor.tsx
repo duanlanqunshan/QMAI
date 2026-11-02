@@ -5,8 +5,9 @@ import { Textarea } from "@/components/ui/textarea"
 import { useWikiStore } from "@/stores/wiki-store"
 import { readFile, writeFile } from "@/commands/fs"
 import { join } from "@tauri-apps/api/path"
+import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
 
-const DEFAULT_DE_AI_SKILL = `# 中文小说去AI味专业规则
+const LEGACY_DE_AI_SKILL = `# 中文小说去AI味专业规则
 
 ## 一、AI味识别清单（必须消除）
 
@@ -133,6 +134,8 @@ const DEFAULT_DE_AI_SKILL = `# 中文小说去AI味专业规则
 - Writing Humanizer: https://github.com/shyuan/writing-humanizer`
 
 export function DeAiSkillEditor() {
+  // 保留旧规则源码供追溯；默认展示与运行时同源的真人感写作规则。
+  void LEGACY_DE_AI_SKILL
   const project = useWikiStore((s) => s.project)
   const [content, setContent] = useState("")
   const [saving, setSaving] = useState(false)
@@ -152,7 +155,7 @@ export function DeAiSkillEditor() {
       setContent(skillContent)
       setIsDefault(false)
     } catch {
-      setContent(DEFAULT_DE_AI_SKILL)
+      setContent(buildHumanWritingDirective())
       setIsDefault(true)
     }
   }
@@ -174,7 +177,7 @@ export function DeAiSkillEditor() {
   }
 
   async function handleReset() {
-    setContent(DEFAULT_DE_AI_SKILL)
+    setContent(buildHumanWritingDirective())
     setMessage("已重置为默认规则")
     setTimeout(() => setMessage(""), 2000)
   }
@@ -182,9 +185,9 @@ export function DeAiSkillEditor() {
   return (
     <div className="flex flex-col gap-4 p-4">
       <div>
-        <Label>去AI味Skill</Label>
+        <Label>Human Writing 真人感写作规则</Label>
         <p className="text-sm text-muted-foreground mt-1">
-          自定义去AI味规则，将应用到全局所有去AI味功能（章节去AI味、选中文本去AI味、AI会话深度思考阶段6）
+          正文写作、续写、标准与深度改稿、选区润色默认使用 Human Writing；本项目自定义规则会随写作请求一同加载，不影响事实抽取与原文定位。
         </p>
         {isDefault && (
           <p className="text-xs text-amber-600 mt-2">
@@ -210,7 +213,7 @@ export function DeAiSkillEditor() {
       <div className="rounded-md border bg-muted/20 p-3 text-xs text-muted-foreground">
         <div className="font-medium mb-2">使用提示：</div>
         <ul className="space-y-1 list-disc list-inside">
-          <li>编辑规则后点击"保存"，将自动应用到所有去AI味功能</li>
+          <li>编辑规则后点击"保存"，将应用到本项目正文写作和改稿，不改变其他项目</li>
           <li>可以参考默认规则，根据你的写作风格调整</li>
           <li>支持多行文本，可以使用分点、分段的形式组织规则</li>
           <li>规则会保存为项目根目录下的 de-ai-skill.txt 文件</li>

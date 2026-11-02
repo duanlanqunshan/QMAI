@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
+  buildEditSearchQuery,
+  extractEditSearchKeywords,
   isChatEditRequest,
   parseStructuredChapterEdits,
   resolveChatEditTarget,
@@ -179,5 +181,44 @@ title: "第13章"
       ok: false,
       message: "第12章缺少修改结果，已停止写回。",
     })
+  })
+})
+
+describe("extractEditSearchKeywords / buildEditSearchQuery", () => {
+  it("抽取引号/书名号里的实体名", () => {
+    const q = `请把"赤壁之战"那段里的《三国演义》人物"周瑜"再润色一下`
+    const kws = extractEditSearchKeywords(q)
+    expect(kws).toContain("赤壁之战")
+    expect(kws).toContain("三国演义")
+    expect(kws).toContain("周瑜")
+  })
+
+  it("过滤掉停用词与短促语气词", () => {
+    const q = "请帮我稍微修改一下这一章的开头"
+    const kws = extractEditSearchKeywords(q)
+    expect(kws).not.toContain("请")
+    expect(kws).not.toContain("帮我")
+    expect(kws).not.toContain("稍微")
+    expect(kws).not.toContain("一下")
+    expect(kws).not.toContain("这一章") // 形如「这一章」不会被整段当关键词
+    expect(kws).not.toContain("开头") // 已停用
+  })
+
+  it("buildEditSearchQuery 拼成 原话 | 关键词 形式", () => {
+    const q = `把"吕蒙"的伏笔收回去`
+    const s = buildEditSearchQuery(q)
+    expect(s.startsWith(q)).toBe(true)
+    expect(s).toContain("|")
+    expect(s).toContain("吕蒙")
+  })
+
+  it("抽取为空时 buildEditSearchQuery 原样返回原话", () => {
+    const q = "请帮我稍微修改一下这章"
+    expect(buildEditSearchQuery(q)).toBe(q)
+  })
+
+  it("无关键词时返回空数组（不会抛错）", () => {
+    expect(extractEditSearchKeywords("")).toEqual([])
+    expect(extractEditSearchKeywords("   ")).toEqual([])
   })
 })

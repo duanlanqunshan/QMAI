@@ -23,6 +23,10 @@ export interface SettingsDraft {
 
   // Embedding
   embeddingEnabled: boolean
+  /** "api" = HTTP 端点（默认）；"local-onnx" = 桌面端本地 ONNX 离线推理。 */
+  embeddingProvider: "api" | "local-onnx"
+  /** local-onnx 模式的模型目录（HF hub 缓存根 / models-- 目录 / snapshot 目录 / 模型根均可）。 */
+  embeddingLocalModelDir: string
   embeddingEndpoint: string
   embeddingApiKey: string
   embeddingModel: string

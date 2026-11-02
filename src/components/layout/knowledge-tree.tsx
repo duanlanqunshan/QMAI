@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
-import { deleteFile, fileExists, listDirectory, readFile, writeFile, openFileLocation } from "@/commands/fs"
+import { deleteFile, fileExists, listDirectory, readFile, renamePath, writeFile, openFileLocation } from "@/commands/fs"
 import type { FileNode } from "@/types/wiki"
 import { buildChapterWordCountLabel, getChapterStatusLabel } from "@/lib/chapter-display"
 import { normalizePath } from "@/lib/path-utils"
@@ -38,6 +38,7 @@ interface KnowledgeTreeProps {
   pendingPages?: WikiPageInfo[]
   onRemovePendingPage?: (pagePath: string) => void
   onRequestCreate?: (request: KnowledgeCreateRequest) => void
+  onTargetFolderChange?: (folderPath: string | null) => void
 }
 
 interface CreateMenuState {
@@ -260,6 +261,7 @@ export function KnowledgeTree({
   pendingPages = [],
   onRemovePendingPage,
   onRequestCreate,
+  onTargetFolderChange,
 }: KnowledgeTreeProps) {
   const { t } = useTranslation()
   const project = useWikiStore((s) => s.project)
@@ -278,6 +280,8 @@ export function KnowledgeTree({
   const [renamingPath, setRenamingPath] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState("")
   const [renamingBusy, setRenamingBusy] = useState(false)
+  const [renamingFolderPath, setRenamingFolderPath] = useState<string | null>(null)
+  const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null)
   const [dragSource, setDragSource] = useState<string | null>(null)
   const [dragInsertIndex, setDragInsertIndex] = useState<number | null>(null)
   const [isDragging, setIsDragging] = useState(false)
@@ -289,6 +293,7 @@ export function KnowledgeTree({
   const lastPointerTypeRef = useRef<string>("mouse")
   const removeGlobalPointerListenersRef = useRef<(() => void) | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const renameSubmittingRef = useRef(false)
 
   useEffect(() => { dragSourceRef.current = dragSource }, [dragSource])
   useEffect(() => { dragInsertIndexRef.current = dragInsertIndex }, [dragInsertIndex])
@@ -394,8 +399,11 @@ export function KnowledgeTree({
 
   const handleDeleteClick = useCallback(async (pagePath: string) => {
     if (!project) return
-    if (armedPath !== pagePath) {
-      setArmedPath(pagePath)
+    const pageItem = effectivePages.find((p) => p.path === pagePath)
+    const pageTitle = pageItem?.title || pagePath.split("/").pop() || "此章节"
+    const confirmed = window.confirm(`确认将章节“${pageTitle}”移到回收站吗？`)
+    if (!confirmed) {
+      setArmedPath(null)
       return
     }
 
@@ -426,7 +434,7 @@ export function KnowledgeTree({
     } finally {
       setDeletingPath(null)
     }
-  }, [project, armedPath, filterType, loadPages, onRemovePendingPage, setFileTree, bumpDataVersion, selectedFile, setSelectedFile])
+  }, [project, effectivePages, filterType, loadPages, onRemovePendingPage, setFileTree, bumpDataVersion, selectedFile, setSelectedFile])
 
   const handleDeleteFolder = useCallback(async (folderPath: string) => {
     if (!project || filterType !== "outline") return
@@ -471,12 +479,16 @@ export function KnowledgeTree({
       if (selectedFile?.startsWith(`${normalizedFolderPath}/`)) {
         setSelectedFile(null)
       }
+      if (selectedFolderPath === normalizedFolderPath || selectedFolderPath?.startsWith(`${normalizedFolderPath}/`)) {
+        setSelectedFolderPath(null)
+        onTargetFolderChange?.(null)
+      }
     } catch (error) {
       console.error("[KnowledgeTree] folder delete failed:", error)
     } finally {
       setDeletingPath(null)
     }
-  }, [project, filterType, sectionNodes, t, loadPages, setFileTree, bumpDataVersion, selectedFile, setSelectedFile, onRemovePendingPage])
+  }, [project, filterType, sectionNodes, t, loadPages, setFileTree, bumpDataVersion, selectedFile, setSelectedFile, selectedFolderPath, onTargetFolderChange, onRemovePendingPage])
 
   const updatePageTitleContent = useCallback((content: string, newTitle: string, newChapterNumber?: number | null) => {
     const escapedTitle = newTitle.replace(/"/g, '\\"')
@@ -542,7 +554,7 @@ export function KnowledgeTree({
   }, [])
 
   const submitRenamePage = useCallback(async () => {
-    if (!renamingPath || renamingBusy) return
+    if (!renamingPath || renameSubmittingRef.current) return
     const newTitle = renameValue.trim()
     if (!newTitle) {
       setRenamingPath(null)
@@ -557,6 +569,7 @@ export function KnowledgeTree({
       return
     }
 
+    renameSubmittingRef.current = true
     setRenamingBusy(true)
     try {
       const duplicate = effectivePages.some((page) => page.path !== renamingPath && page.type === current.type && page.title.trim() === newTitle)
@@ -583,11 +596,18 @@ export function KnowledgeTree({
         : `${makeSafeFileSlug(newTitle)}.md`
       const targetPath = await getUniquePagePath(getDirName(renamingPath), targetFileName, renamingPath)
 
-      await writeFile(targetPath, nextContent)
       if (targetPath !== renamingPath) {
-        await deleteFile(renamingPath)
+        await renamePath(renamingPath, targetPath)
+        try {
+          await writeFile(targetPath, nextContent)
+        } catch (error) {
+          await renamePath(targetPath, renamingPath).catch(() => {})
+          throw error
+        }
         if (selectedFile === renamingPath) setSelectedFile(targetPath)
         onRemovePendingPage?.(renamingPath)
+      } else {
+        await writeFile(targetPath, nextContent)
       }
 
       await loadPages()
@@ -599,11 +619,63 @@ export function KnowledgeTree({
     } catch (error) {
       console.error("[KnowledgeTree] rename failed:", error)
     } finally {
+      renameSubmittingRef.current = false
       setRenamingBusy(false)
       setRenamingPath(null)
       setRenameValue("")
     }
-  }, [renamingPath, renamingBusy, renameValue, effectivePages, updatePageTitleContent, selectedFile, setSelectedFile, onRemovePendingPage, loadPages, project, setFileTree, bumpDataVersion])
+  }, [renamingPath, renameValue, effectivePages, updatePageTitleContent, selectedFile, setSelectedFile, onRemovePendingPage, loadPages, project, setFileTree, bumpDataVersion])
+
+  const startRenameFolder = useCallback((folderPath: string) => {
+    setCreateMenu(null)
+    setRenamingFolderPath(folderPath)
+    setRenameValue(folderPath.split("/").pop() ?? "")
+  }, [])
+
+  const submitRenameFolder = useCallback(async () => {
+    if (!project || !renamingFolderPath || renameSubmittingRef.current) return
+    const newName = renameValue.trim()
+    if (!newName) {
+      setRenamingFolderPath(null)
+      setRenameValue("")
+      return
+    }
+    const parentDir = getDirName(renamingFolderPath)
+    const targetPath = `${parentDir}/${makeSafeFileSlug(newName, "folder")}`
+    if (targetPath === renamingFolderPath) {
+      setRenamingFolderPath(null)
+      setRenameValue("")
+      return
+    }
+
+    renameSubmittingRef.current = true
+    setRenamingBusy(true)
+    try {
+      if (await fileExists(targetPath)) {
+        window.alert("同级目录下已存在同名文件夹。")
+        return
+      }
+      await renamePath(renamingFolderPath, targetPath)
+      const tree = await listDirectory(normalizePath(project.path))
+      setFileTree(tree)
+      bumpDataVersion()
+      if (selectedFolderPath === renamingFolderPath) {
+        setSelectedFolderPath(targetPath)
+        onTargetFolderChange?.(targetPath)
+      }
+      if (selectedFile?.startsWith(`${renamingFolderPath}/`)) {
+        setSelectedFile(`${targetPath}${selectedFile.slice(renamingFolderPath.length)}`)
+      }
+    } catch (error) {
+      console.error("[KnowledgeTree] folder rename failed:", error)
+      window.alert(`重命名文件夹失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      renameSubmittingRef.current = false
+      setRenamingBusy(false)
+      setRenamingFolderPath(null)
+      setRenameValue("")
+    }
+  }, [project, renamingFolderPath, renameValue, setFileTree, bumpDataVersion, selectedFolderPath, onTargetFolderChange, selectedFile, setSelectedFile])
 
   const cancelRenamePage = useCallback(() => {
     if (renamingBusy) return
@@ -862,18 +934,22 @@ export function KnowledgeTree({
       const normalizedPath = normalizePath(node.path)
       if (node.is_dir) {
         const isCollapsed = collapsedFolders[normalizedPath] ?? false
+        const isSelectedFolder = selectedFolderPath === normalizedPath
         const folderRow = (
           <div key={normalizedPath}>
             <div
               data-knowledge-interactive="true"
-              className="group flex items-center gap-1 rounded-md px-2 py-1.5 text-sm text-muted-foreground qm-hover"
+              className={`group flex items-center gap-1 rounded-md px-2 py-1.5 text-sm text-muted-foreground ${isSelectedFolder ? "qm-selected" : "qm-hover"}`}
               style={{ paddingLeft: `${depth * 16 + 8}px` }}
               onContextMenu={(event) => openCreateMenu(event, normalizedPath, node.name)}
             >
-              <button
-                type="button"
-                onClick={() => toggleFolder(normalizedPath)}
-                className="flex flex-1 items-center gap-1.5 text-left"
+              <div
+                onClick={() => {
+                  setSelectedFolderPath(normalizedPath)
+                  onTargetFolderChange?.(normalizedPath)
+                  toggleFolder(normalizedPath)
+                }}
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
               >
                 {isCollapsed ? (
                   <ChevronRight className="h-3.5 w-3.5 shrink-0" />
@@ -881,9 +957,33 @@ export function KnowledgeTree({
                   <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <Folder className="h-4 w-4 shrink-0 text-amber-500" />
-                <span className="truncate font-medium">{node.name}</span>
+                {renamingFolderPath === normalizedPath ? (
+                  <input
+                    type="text"
+                    value={renameValue}
+                    onChange={(event) => setRenameValue(event.target.value)}
+                    onClick={(event) => event.stopPropagation()}
+                    onBlur={() => void submitRenameFolder()}
+                    onKeyDown={(event) => {
+                      event.stopPropagation()
+                      if (event.key === "Enter") {
+                        event.preventDefault()
+                        void submitRenameFolder()
+                      } else if (event.key === "Escape") {
+                        event.preventDefault()
+                        setRenamingFolderPath(null)
+                        setRenameValue("")
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded border bg-background px-1.5 py-0.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+                    autoFocus
+                    disabled={renamingBusy}
+                  />
+                ) : (
+                  <span className="truncate font-medium">{node.name}</span>
+                )}
                 <span className="ml-auto text-[10px] text-muted-foreground/60">{countMarkdownDescendants(node)}</span>
-              </button>
+              </div>
             </div>
             {!isCollapsed && node.children && renderNodes(node.children, depth + 1)}
           </div>
@@ -919,10 +1019,8 @@ export function KnowledgeTree({
             WebkitTouchCallout: filterType === "chapter" ? "none" : undefined,
           }}
         >
-          <button
-            type="button"
+          <div
             onClick={() => handlePageClick(normalizedPath)}
-            disabled={renamingPath === normalizedPath}
             className={`flex min-w-0 flex-1 items-center justify-between gap-2 px-2 py-1 text-left text-sm ${
               isSelected ? "qm-selected-muted" : "text-muted-foreground group-hover:text-foreground"
             }`}
@@ -962,7 +1060,7 @@ export function KnowledgeTree({
                 )}
               </>
             )}
-          </button>
+          </div>
           <DeleteButton
             armed={isArmed}
             deleting={isDeleting}
@@ -983,6 +1081,10 @@ export function KnowledgeTree({
     renamingPath,
     renameValue,
     renamingBusy,
+    renamingFolderPath,
+    selectedFolderPath,
+    onTargetFolderChange,
+    submitRenameFolder,
     openCreateMenu,
     toggleFolder,
     submitRenamePage,
@@ -1058,6 +1160,18 @@ export function KnowledgeTree({
               <Folder className="h-3.5 w-3.5" />
               {filterType === "chapter" ? t("sidebar.newVolume") : t("sidebar.newFolder")}
             </button>
+            {filterType === "outline" && createMenu.targetFolderPath ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-accent"
+                onClick={() => {
+                  const targetFolderPath = createMenu.targetFolderPath
+                  if (targetFolderPath) startRenameFolder(targetFolderPath)
+                }}
+              >
+                {t("knowledgeTree.rename")}
+              </button>
+            ) : null}
             {filterType === "outline" && createMenu.targetFolderPath ? (
               <button
                 type="button"

@@ -90,10 +90,10 @@ export function DismantlingView() {
           messages,
           {
             onToken: (token) => { output += token },
-            onDone: resolve,
+            onDone: () => resolve(),
             onError: reject,
           },
-        )
+       )
       })
       const memory = extractStructureMemoryFromAnalysis(output)
       const analysis: DismantlingAnalysis = {
@@ -161,10 +161,10 @@ export function DismantlingView() {
           messages,
           {
             onToken: (token) => { output += token },
-            onDone: resolve,
+            onDone: () => resolve(),
             onError: reject,
           },
-        )
+       )
       })
       const memory = extractStructureMemoryFromAnalysis(output)
       const analysis: DismantlingAnalysis = {

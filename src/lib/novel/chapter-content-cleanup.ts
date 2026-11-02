@@ -2,19 +2,29 @@ function stripThinkingBlocks(content: string): string {
   return content
     .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, "")
     .replace(/<think(?:ing)?>[\s\S]*$/gi, "")
+    // 兜底：清理被前面步骤截断后残留的孤立收尾标签（如截取出 "<think>…" 内部片段时）
+    .replace(/<\/think(?:ing)?>/gi, "")
 }
 
-function stripLeadingMeta(lines: string[]): string[] {
+function stripLeadingMeta(
+  lines: string[],
+  options: { preserveLeadingChapterTitle?: boolean } = {},
+): string[] {
   let index = 0
 
+  // 跳过开头空行
   while (index < lines.length && !lines[index].trim()) index += 1
 
-  if (/^#{1,6}\s*第\s*\d+\s*章/.test(lines[index]?.trim() ?? "")) {
-    index += 1
+  // 剥掉 AI 重复输出的冗余 `# 第N章` 标题行——除非调用方要求保留
+  // (整章重写路径通过 ensureRewrittenChapterTitle 补的细纲标题需要保留)
+  if (!options.preserveLeadingChapterTitle) {
+    if (/^#{1,6}\s*第\s*\d+\s*章/.test(lines[index]?.trim() ?? "")) {
+      index += 1
+    }
+    while (index < lines.length && !lines[index].trim()) index += 1
   }
 
-  while (index < lines.length && !lines[index].trim()) index += 1
-
+  // 剥掉开头的 blockquote 引用块
   while (/^>\s*/.test(lines[index]?.trim() ?? "")) {
     index += 1
   }
@@ -44,10 +54,15 @@ function stripCitationSyntax(content: string): string {
     .replace(/\[(?:\d+(?:\s*,\s*\d+)*)\]/g, "")
 }
 
-export function cleanGeneratedChapterContentForSave(content: string): string {
+export function cleanGeneratedChapterContentForSave(
+  content: string,
+  options: { preserveLeadingChapterTitle?: boolean } = {},
+): string {
   const withoutThinking = stripThinkingBlocks(content).replace(/\r\n?/g, "\n")
   const withoutCitations = stripCitationSyntax(withoutThinking)
-  const lines = stripTrailingAssistantOffer(stripLeadingMeta(withoutCitations.split("\n")))
+  const lines = stripTrailingAssistantOffer(
+    stripLeadingMeta(withoutCitations.split("\n"), options),
+  )
 
   const cleaned = lines
     .join("\n")

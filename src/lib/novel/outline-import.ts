@@ -137,6 +137,12 @@ function inferOutlineMeta(sourcePath: string, rawContent: string, targetFolders:
   }
 }
 
+function withExplicitTargetFolders(meta: InferredOutlineMeta, targetFolders?: readonly string[]): InferredOutlineMeta {
+  return targetFolders && targetFolders.length > 0
+    ? { ...meta, targetFolders: [...targetFolders] }
+    : meta
+}
+
 function buildOutlineMarkdown(meta: InferredOutlineMeta, content: string, sourcePath: string): string {
   const body = sanitizeImportedBody(content)
   const relativeSourcePath = normalizePath(sourcePath)
@@ -206,12 +212,16 @@ async function importSingleOutlineFile(
   projectPath: string,
   sourcePath: string,
   targetFolders: string[] = [],
+  explicitTargetFolders?: readonly string[],
 ): Promise<string | null> {
   const normalizedSourcePath = normalizePath(sourcePath)
   if (!isOutlineImportablePath(normalizedSourcePath)) return null
 
   const content = await readFile(normalizedSourcePath)
-  const meta = inferOutlineMeta(normalizedSourcePath, content, targetFolders)
+  const meta = withExplicitTargetFolders(
+    inferOutlineMeta(normalizedSourcePath, content, targetFolders),
+    explicitTargetFolders,
+  )
   const targetDir = await ensureOutlineDirectory(projectPath, meta.targetFolders)
   const targetPath = await getUniqueOutlinePath(targetDir, `${makeSafeFileSlug(meta.title)}.md`)
 
@@ -254,12 +264,16 @@ export async function collectOutlineImportCandidatesFromFolder(selectedFolder: s
   })
 }
 
-export async function importOutlineFiles(projectPath: string, sourcePaths: string[]): Promise<string[]> {
+export async function importOutlineFiles(
+  projectPath: string,
+  sourcePaths: string[],
+  targetFolders?: readonly string[],
+): Promise<string[]> {
   const importedPaths: string[] = []
 
   for (const sourcePath of sourcePaths) {
     try {
-      const importedPath = await importSingleOutlineFile(projectPath, sourcePath)
+      const importedPath = await importSingleOutlineFile(projectPath, sourcePath, [], targetFolders)
       if (importedPath) importedPaths.push(importedPath)
     } catch (error) {
       console.error("[outline-import] failed to import file:", sourcePath, error)
@@ -272,12 +286,21 @@ export async function importOutlineFiles(projectPath: string, sourcePaths: strin
 export async function importOutlineCandidates(
   projectPath: string,
   candidates: readonly OutlineImportCandidate[],
+  targetFolderPrefix: readonly string[] = [],
 ): Promise<string[]> {
   const importedPaths: string[] = []
 
   for (const candidate of candidates) {
     try {
-      const importedPath = await importSingleOutlineFile(projectPath, candidate.path, candidate.targetFolders)
+      const explicitTargetFolders = targetFolderPrefix.length > 0
+        ? [...targetFolderPrefix, ...candidate.targetFolders]
+        : undefined
+      const importedPath = await importSingleOutlineFile(
+        projectPath,
+        candidate.path,
+        candidate.targetFolders,
+        explicitTargetFolders,
+      )
       if (importedPath) importedPaths.push(importedPath)
     } catch (error) {
       console.error("[outline-import] failed to import folder file:", candidate.path, error)

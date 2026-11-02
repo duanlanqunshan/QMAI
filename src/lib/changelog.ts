@@ -7,6 +7,81 @@ export interface ChangelogEntry {
   }
 }
 
+const TWO_POINT_TWO_TWENTY_CHANGELOG: ChangelogEntry = {
+  version: "2.2.20",
+  date: "2026-11-03",
+  highlights: {
+    en: [
+      "Hardened the deep-writing pipeline: a channel health probe now runs before generation (auto-retries up to 3 times), and empty responses trigger automatic retry with output-budget downgrade, so a flaky endpoint no longer wastes a whole run.",
+      "Added final-length validation and a revision-length guard: when the revision output is much shorter than the draft the draft is kept, and a final chapter below the soft minimum is flagged instead of silently saved.",
+      "Added a thinking switch for Zhipu GLM and fixed zero-visible-output cases on thinking models (some endpoints ignore the disabled flag and burn the whole output budget on reasoning).",
+      "Split the 'creative basis' note from the prose: it now renders as a collapsible reference block and is stripped when saving to the chapter library.",
+      "Empty-content save guard: saving is refused with a clear prompt when the generated content is empty or only a chapter title.",
+    ],
+    zh: [
+      "深度写作链路容错加固：生成前进行写作通道健康探测（失败自动重试至多 3 次），空响应自动重试并降档输出预算，通道抖动不再导致整章白等。",
+      "新增终稿字数校验与返修长度守卫：返修输出明显短于初稿时回退采用初稿，终稿低于软下限时明确提示，不再静默保存偏短章节。",
+      "补齐智谱 GLM 的思考开关，并修复思考型模型在部分端点思考无法关闭、耗尽输出预算导致正文 0 字的问题。",
+      "「创作依据说明」与正文视觉区分：渲染为可折叠的参考块，保存到章节库时自动剥离，不写入章节正文。",
+      "空内容保存守卫：生成内容为空或只有章节标题时拒绝保存并给出可操作指引。",
+      "深度写作「＋章纲写作」入口改为跳转写作对话，复用完整写作链路（写作任务模型 + 深度生成）。",
+      "修复审稿/写作独立模型配置未生效与错误提示问题，模型测试与运行时行为保持一致。",
+    ],
+  },
+}
+
+const TWO_POINT_TWO_NINETEEN_CHANGELOG: ChangelogEntry = {
+  version: "2.2.19",
+  date: "2026-10-18",
+  highlights: {
+    en: ["Restored the Git backend baseline, fixed streaming/edit safety, and enabled Human Writing across prose generation and revision."],
+    zh: [
+      "从 Git 恢复缺失的桌面端后端源码，保留现有前端及未提交改动。",
+      "内置 Human Writing，默认应用于正文写作、续写、改稿、润色与审稿修改。",
+      "保留作者文风、角色声线、事实、标题和字数要求，避免机械删词与固定比例压缩。",
+      "修复并发流式请求共享 UTF-8 解码器导致的中文乱码与内容丢失。",
+      "修复已取消请求仍发送的问题，完成后清理超时资源。",
+      "修复深度改稿取消后仍接受结果，以及重试丢失输出额度的问题。",
+      "修复多章重写错误套用同一正文，无法唯一识别章节时停止写回。",
+      "不再仅凭文字长度将解释与修改建议误认为重写正文。",
+      "AI修改章节与选区修改继续保留用户确认和原文定位保护。",
+      "项目自定义写作规则保留，JSON结构与 SEARCH 原文不做文风改写。",
+      "便携打包保留旧输出备份，EXE替换失败明确报错，不伪报成功。",
+      "增加流式生命周期、改稿安全和正文技能覆盖回归测试。",
+    ],
+  },
+}
+
+const TWO_POINT_TWO_FIFTEEN_CHANGELOG: ChangelogEntry = {
+  version: "2.2.15",
+  date: "2026-08-04",
+  highlights: {
+    en: [
+      "Added a confirmation dialog before AI Edit-Chapter writes back: chapter number, plus added/removed line counts, and collapsible original/modified previews. Cancel keeps the original chapter untouched.",
+      "AI Edit-Chapter prompt now asks the model to keep unchanged parts as-is instead of rewriting the whole chapter.",
+      "Manual chapter editing no longer jumps the cursor to the end: first-load focus runs only once, and unsaved local edits are never overwritten by external content updates even when the textarea is blurred.",
+      "AI Edit-Chapter unique-anchor rewrite now expands the needle up to 32 chars to find a unique match, with a 16-char minimum for conservative rejection on short repeats.",
+      "AI Review thinking panel now refreshes in real time via onReasoningToken; stage output falls back to reasoning content so it no longer sticks on \"正在分析...\".",
+      "AI Review shows a completed status banner with error/warning/info counts and keeps the thinking block collapsed but expandable after review ends.",
+      "AI Review history entries are now named \"第X章 AI 审核\" (six-dimension: \"第X章 六维审查\") instead of a generic label.",
+    ],
+    zh: [
+      "AI修改章节写回前必须用户确认：弹窗显示章节号、新增/删除行数差，以及原文/修改稿折叠预览，取消则原章节保持不变，杜绝未经同意直接覆盖正式章节。",
+      "AI修改章节提示词改为要求模型只改指令范围内内容、未改动部分原样保留，避免整章重写。",
+      "修复正文编辑时输入或删除后光标跳到别处的问题：首次聚焦只执行一次，且在 manualSave 模式下只要本地存在未保存改动，一律忽略外部 content 更新，即便失焦也不会覆盖。",
+      "AI修改章节唯一锚定定位失败时改为扩展上下文（前后32字符）寻找唯一匹配，最短16字符起启用，对短重复句仍保守拒绝。",
+      "AI审核思考过程实时刷新，阶段产物在 content 为空时回退使用 reasoning，不再卡在“正在分析…”占位。",
+      "AI审核完成后展示状态横幅并统计错误/警告/信息计数，思考面板可折叠/展开保留。",
+      "AI审核历史记录改名为“第X章 AI 审核”，六维审查为“第X章 六维审查”，区分明确。",
+      "API key 输入框增加小眼睛切换显示/隐藏，provider/embedding/rerank 错误归一化，重排可连通性容错。",
+      "新增术语守卫模块与章纲写作对话框，章纲写作注入上下文包并按章节级相关性筛选。",
+      "写作工作区新增双标签页布局，章纲写作任务标签明确，思考过程和引用资料默认折叠。",
+      "批量导入大纲自动分类，仓库安全骨架就绪（.gitignore 屏蔽本地文档/AI 工具配置）。",
+      "隐私声明与三层密钥保护补充，链接指向 duanlanqunshan/QMAI。",
+    ],
+  },
+}
+
 const TWO_POINT_TWO_TEN_CHANGELOG: ChangelogEntry = {
   version: "2.2.10",
   date: "2026-06-09",
@@ -342,6 +417,9 @@ export const CHANGELOG: ChangelogEntry[] = [
 ]
 
 export function currentVersionChangelog(version: string): ChangelogEntry[] {
+  if (version === TWO_POINT_TWO_TWENTY_CHANGELOG.version) return [TWO_POINT_TWO_TWENTY_CHANGELOG]
+  if (version === TWO_POINT_TWO_NINETEEN_CHANGELOG.version) return [TWO_POINT_TWO_NINETEEN_CHANGELOG]
+  if (version === TWO_POINT_TWO_FIFTEEN_CHANGELOG.version) return [TWO_POINT_TWO_FIFTEEN_CHANGELOG]
   if (version === TWO_POINT_TWO_THIRTEEN_CHANGELOG.version) return [TWO_POINT_TWO_THIRTEEN_CHANGELOG]
   if (version === TWO_POINT_TWO_TWELVE_CHANGELOG.version) return [TWO_POINT_TWO_TWELVE_CHANGELOG]
   if (version === TWO_POINT_TWO_ELEVEN_CHANGELOG.version) return [TWO_POINT_TWO_ELEVEN_CHANGELOG]
@@ -361,6 +439,9 @@ export function currentVersionChangelog(version: string): ChangelogEntry[] {
 
 export function allChangelog(): ChangelogEntry[] {
   return [
+    TWO_POINT_TWO_TWENTY_CHANGELOG,
+    TWO_POINT_TWO_NINETEEN_CHANGELOG,
+    TWO_POINT_TWO_FIFTEEN_CHANGELOG,
     TWO_POINT_TWO_THIRTEEN_CHANGELOG,
     TWO_POINT_TWO_TWELVE_CHANGELOG,
     TWO_POINT_TWO_ELEVEN_CHANGELOG,

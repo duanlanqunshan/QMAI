@@ -36,7 +36,14 @@ export function normalizeChapterEditFile(input: {
     }
   }
 
-  const correctedTitle = `第${input.targetChapterNumber}章`
+  const originalTitle = input.originalContent
+    ? parseFrontmatter(input.originalContent).frontmatter?.title
+    : undefined
+  const originalTitleText = typeof originalTitle === "string" ? originalTitle.trim() : ""
+  const originalTitleMatchesTarget = new RegExp(`^第${input.targetChapterNumber}章(?:\\s+.+)?$`).test(originalTitleText)
+  const correctedTitle = originalTitleMatchesTarget
+    ? originalTitleText
+    : `第${input.targetChapterNumber}章`
   const frontmatter = {
     ...frontmatterFields,
     chapter_number: String(input.targetChapterNumber),
@@ -51,7 +58,12 @@ export function normalizeChapterEditFile(input: {
   // 正文缺少标题行时自动补一行章节标题，而不是拒绝写回。
   const hasHeading = /^#\s+.+$/m.test(body)
   const correctedBody = hasHeading
-    ? body.replace(/^#\s+.+$/m, `# ${correctedTitle}`)
+    ? body.replace(/^#\s+.+$/m, (heading) => {
+      const headingTitle = heading.replace(/^#\s+/, "").trim()
+      const isGenericHeading = headingTitle === `第${input.targetChapterNumber}章`
+      const headingMatchesTarget = new RegExp(`^第${input.targetChapterNumber}章(?:\\s+.+)?$`).test(headingTitle)
+      return `# ${isGenericHeading || !headingMatchesTarget ? correctedTitle : headingTitle}`
+    })
     : `# ${correctedTitle}\n\n${body}`
 
   return {

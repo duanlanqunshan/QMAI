@@ -32,17 +32,18 @@ describe("startNovelReviewRun", () => {
     mocks.pickRevisionFeedbackFromReviewResults.mockReturnValue([])
   })
 
-  it("stores staged review thinking while the review is running", async () => {
+  it("stores review thinking while the review is running", async () => {
     mocks.reviewChapter.mockImplementation(async (
       _projectPath: string,
       _fileContent: string,
       _chapterNumber: number | undefined,
-      callbacks: { onThinking?: (content: string) => void },
+      callbacks: { onThinking?: (content: string) => void; onContextLoaded?: (ctx: unknown) => void },
     ) => {
-      callbacks.onThinking?.("## 阶段1：审查任务识别\n正在识别目标章节")
+      callbacks.onContextLoaded?.({ chapter: "审稿第8章", wikiSources: ["林渡·A-7审计官"] })
+      callbacks.onThinking?.("正在审稿...")
       const current = useWikiStore.getState().reviewRun
       expect(current?.running).toBe(true)
-      expect(current?.thinking).toContain("阶段1：审查任务识别")
+      expect(current?.thinking).toContain("正在审稿")
       return []
     })
 
@@ -53,6 +54,8 @@ describe("startNovelReviewRun", () => {
       t: ((key: string) => key) as never,
     })
 
-    expect(useWikiStore.getState().reviewRun?.thinking).toContain("阶段1：审查任务识别")
+    expect(useWikiStore.getState().reviewRun?.thinking).toContain("正在审稿")
+    expect(useWikiStore.getState().reviewRun?.loadedContext?.chapter).toBe("审稿第8章")
+    expect(useWikiStore.getState().reviewRun?.loadedContext?.wikiSources).toEqual(["林渡·A-7审计官"])
   })
 })

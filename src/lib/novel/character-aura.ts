@@ -44,6 +44,8 @@ export interface BuildCharacterAuraContextOptions {
   fallbackAuraId?: string
   previewMode?: "context" | "writing"
   matchingText?: string
+  /** 本章实体范围：仅当 scope 明确命中人物时才收缩注入；否则全量注入。 */
+  entityScope?: import("./entity-scope").EntityScope
 }
 
 export interface CharacterAuraStore {
@@ -450,6 +452,8 @@ export async function loadCharacterAuraResearchDocument(aura: CharacterAura, fil
   return readSkillFileWithFallback(joinPath(aura.skillFolder, "references", "research", fileName), projectPath)
 }
 
+// 保留供审稿兜底/后续恢复使用，避免 tsc noUnusedLocals 报错
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 async function buildCompressedSkillSummary(aura: CharacterAura): Promise<string[]> {
   if (!aura.skillFolder) return []
   const lines: string[] = []
@@ -476,6 +480,7 @@ async function buildCompressedSkillSummary(aura: CharacterAura): Promise<string[
   if (skillReadFailed || researchReadFailed) lines.push("  - 灵魂文档读取失败，已降级使用结构化灵魂字段。")
   return lines
 }
+void buildCompressedSkillSummary
 
 function compressMarkdownForAuraContext(markdown: string, maxLength: number): string {
   const cleanedLines = markdown
@@ -496,21 +501,22 @@ export async function buildCharacterAuraContext(
   const store = await loadCharacterAuraStore(projectPath)
   if (store.bindings.length === 0) return ""
   const allAuras = [...BUILT_IN_CHARACTER_AURAS, ...store.customAuras]
-  const matchingText = [task, options.matchingText ?? ""].filter(Boolean).join("\n")
-  const normalizedTask = normalizeCharacterText(matchingText)
-  const tokens = new Set(matchingText.split(/[\s，。、『』《》：:；;,.!?！？\-]+/).filter(Boolean))
-  const matched = store.bindings.filter((binding) => {
-    const normalizedName = normalizeCharacterText(binding.characterName)
-    return (
-      matchingText.includes(binding.characterName)
-      || tokens.has(binding.characterName)
-      || (normalizedName.length > 0 && normalizedTask.includes(normalizedName))
-    )
-  })
-  const effectiveMatched = matched.length > 0 || !options.fallbackAuraId
-    ? matched
-    : store.bindings.filter((binding) => binding.auraId === options.fallbackAuraId)
+
+  // 绑定角色默认【全量注入】，保底不漏（章节细纲常常不带人名）。
+  // 仅当 P2-9 scope 明确命中了人物时，才收缩为「绑定 ∩ 本章出场」——细纲确实带了
+  // 人名时自动变精准；scope 为空/缺快照时走全量。
+  let effectiveMatched = store.bindings
+  const scope = options.entityScope
+  if (scope && scope.has("character")) {
+    const scoped = store.bindings.filter((binding) => scope.characters.has(binding.characterName))
+    if (scoped.length > 0) effectiveMatched = scoped
+  }
+  // fallbackAuraId 兜底：全量注入后仍为空时（理论上仅当 scope 收缩为空），退回指定灵魂。
+  if (effectiveMatched.length === 0 && options.fallbackAuraId) {
+    effectiveMatched = store.bindings.filter((binding) => binding.auraId === options.fallbackAuraId)
+  }
   if (effectiveMatched.length === 0) return ""
+
   if (options.previewMode === "writing") {
     return buildCharacterAuraWritingPreview(task, effectiveMatched, allAuras)
   }
@@ -518,16 +524,12 @@ export async function buildCharacterAuraContext(
   for (const binding of effectiveMatched) {
     const aura = allAuras.find((item) => item.id === binding.auraId)
     if (!aura) continue
+    // 精简 3 行（表达 / 判断 / 价值观反模式）+ 角色标签前置，降体积、降干扰、便于定位。
     lines.push(
-      `- ${binding.characterName}：${aura.name}`,
-      `  - 人物分类：${aura.category ?? "自定义灵魂"}`,
-      `  - 灵魂摘要：${aura.styleDescription}`,
-      `  - 怎么说话 / 表达特征：${aura.expressionDna ?? aura.corpus}`,
-      `  - 怎么想 / 心智模型：${aura.mentalModel ?? aura.styleDescription}`,
-      `  - 怎么判断 / 决策启发式：${aura.decisionHeuristics ?? aura.behaviorRules}`,
-      `  - 什么不做 / 价值观反模式：${aura.valueAntiPatterns ?? aura.notes}`,
-      `  - 知道局限 / 诚实边界：${aura.honestyBoundaries ?? aura.boundaries}`,
-      ...(await buildCompressedSkillSummary(aura)),
+      `【角色·${binding.characterName}】灵魂约束：`,
+      `  说话 / 表达特征：${aura.expressionDna ?? aura.styleDescription}`,
+      `  思考 / 判断方式：${aura.decisionHeuristics ?? aura.mentalModel ?? aura.behaviorRules}`,
+      `  什么不做 / 价值观反模式：${aura.valueAntiPatterns ?? aura.notes}`,
     )
   }
   if (lines.length === 0) return ""

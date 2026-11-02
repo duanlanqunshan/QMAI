@@ -4,13 +4,13 @@ import { ResourceLink } from "../resource-link"
 
 const GUIDE_LINKS = [
   {
-    title: "青幕AI写作完整使用说明",
+    title: "墨客AI写作完整使用说明",
     description: "从安装、模型配置到资料库、小说创作流程的完整说明。",
     url: "https://tcnk9ik08e1c.feishu.cn/wiki/EgjtwCVpCiuOISky1HMcRCQhnhf?from=from_copylink",
     icon: BookOpen,
   },
   {
-    title: "青幕AI写作正式用户手册",
+    title: "墨客AI写作正式用户手册",
     description: "适合正式使用时查阅的功能说明和操作细节。",
     url: "https://tcnk9ik08e1c.feishu.cn/wiki/C7riwVB4HiImwjkOZ6wc7TR3n7f?from=from_copylink",
     icon: FileText,

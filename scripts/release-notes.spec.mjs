@@ -11,10 +11,11 @@ describe("release notes for updater manifest", () => {
 
     expect(notes).not.toMatch(/^QMAI [\d.]+ 发布版本$/)
     expect(notes).toContain("1. ")
-    expect(notes).toContain("去AI味")
-    expect(notes).toContain("前情分析")
-    expect(notes).toContain("阿里百炼")
-    expect(notes.split("\n")).toHaveLength(12)
+    // 当前版本（2.2.20）的核心修复关键词；版本演进时随 changelog 同步更新
+    expect(notes).toContain("通道健康探测")
+    expect(notes).toContain("返修长度守卫")
+    expect(notes).toContain("创作依据说明")
+    expect(notes.split("\n")).toHaveLength(7)
     expect(notes).not.toContain(".codex-temp")
   })
 

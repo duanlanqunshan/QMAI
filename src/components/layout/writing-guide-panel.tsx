@@ -8,12 +8,11 @@ import { Label } from "@/components/ui/label"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { OutlineChatPanel } from "@/components/sources/outline-chat-panel"
 import { useWikiStore } from "@/stores/wiki-store"
-import { useOutlineChatStore } from "@/stores/outline-chat-store"
-import { streamChat, type ChatMessage } from "@/lib/llm-client"
+import { useChatStore } from "@/stores/chat-store"
 import { readSelectedChapterNumberForFile } from "@/lib/novel/chapter-utils"
 import { listDirectory, readFile } from "@/commands/fs"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
-import { buildContextPack, contextPackToPrompt, readChapterOutlineContent } from "@/lib/novel/context-engine"
+import { readChapterOutlineContent } from "@/lib/novel/context-engine"
 import { normalizePath } from "@/lib/path-utils"
 
 type OutlineNode = {
@@ -66,14 +65,6 @@ export function WritingGuidePanel() {
   const project = useWikiStore((s) => s.project)
   const selectedFile = useWikiStore((s) => s.selectedFile)
   const llmConfig = useWikiStore((s) => s.llmConfig)
-  const outlineActiveConversationId = useOutlineChatStore((s) => s.activeConversationId)
-  const outlineCreateConversation = useOutlineChatStore((s) => s.createConversation)
-  const outlineSetActiveConversation = useOutlineChatStore((s) => s.setActiveConversation)
-  const outlineAddMessage = useOutlineChatStore((s) => s.addMessage)
-  const outlineReplaceLastAssistant = useOutlineChatStore((s) => s.replaceLastAssistant)
-  const outlineRemoveLastMessage = useOutlineChatStore((s) => s.removeLastMessage)
-  const outlineSetStreamingContent = useOutlineChatStore((s) => s.setStreamingContent)
-  const outlineSetIsStreaming = useOutlineChatStore((s) => s.setIsStreaming)
 
   const [showChapterComposer, setShowChapterComposer] = useState(false)
   const [composerChapterNumber, setComposerChapterNumber] = useState("")
@@ -91,9 +82,10 @@ export function WritingGuidePanel() {
   const [composerPowerSetting, setComposerPowerSetting] = useState("")
   const [composerForeshadowSetting, setComposerForeshadowSetting] = useState("")
   const [composerLocationSetting, setComposerLocationSetting] = useState("")
-  const [composerProgress, setComposerProgress] = useState<string[]>([])
-  const [composerContextPreview, setComposerContextPreview] = useState<string[]>([])
-  const [composerPromptPreview, setComposerPromptPreview] = useState("")
+  // 发送已改为跳转写作对话（不在此面板流式生成），进度/预览不再写入，仅保留渲染兜底。
+  const [composerProgress] = useState<string[]>([])
+  const [composerContextPreview] = useState<string[]>([])
+  const [composerPromptPreview] = useState("")
   const [composerSending, setComposerSending] = useState(false)
   const lastAutoLoadedChapterRef = useRef<number | null>(null)
 
@@ -130,9 +122,6 @@ export function WritingGuidePanel() {
     setComposerPowerSetting("")
     setComposerForeshadowSetting("")
     setComposerLocationSetting("")
-    setComposerProgress([])
-    setComposerContextPreview([])
-    setComposerPromptPreview("")
     setComposerSending(false)
     if (selectedFile) {
       try {
@@ -215,10 +204,6 @@ export function WritingGuidePanel() {
       window.alert("无法发起 AI 写作：请先在设置中配置 LLM（填写 API Key 和模型名称），或使用本地模型（Ollama）。")
       return
     }
-    setShowChapterComposer(false)
-    setComposerSending(true)
-    setComposerProgress(["开始整理章纲写作请求..."])
-    setComposerContextPreview([])
 
     const parts: string[] = []
     if (composerChapterNumber.trim()) parts.push(`章节号：第${composerChapterNumber.trim()}章`)
@@ -239,102 +224,20 @@ export function WritingGuidePanel() {
     if (composerModificationReq.trim()) parts.push(`修改需求/附加指令：${composerModificationReq.trim()}`)
     if (composerOutline.trim()) parts.push(`章节大纲参考：\n${composerOutline.trim()}`)
     if (parts.length === 0) {
-      setComposerSending(false)
       window.alert("请至少填写一项内容（章节号、标题、大纲等）再发起写作。")
       return
     }
 
     const prompt = "请根据以下章纲要求写作本章内容：\n\n" + parts.join("\n\n")
-    setComposerPromptPreview(prompt)
-    const contextPreviewLines: string[] = []
-    if (composerChapterNumber.trim()) contextPreviewLines.push(`章节号：第${composerChapterNumber.trim()}章`)
-    if (composerChapterTitle.trim()) contextPreviewLines.push(`章节标题：${composerChapterTitle.trim()}`)
-    if (composerOutline.trim()) contextPreviewLines.push(`章节细纲：已载入 ${composerOutline.trim().slice(0, 80)}${composerOutline.trim().length > 80 ? "..." : ""}`)
-    if (composerCharacterSetting.trim()) contextPreviewLines.push(`人物设定：已载入 ${composerCharacterSetting.trim().slice(0, 60)}${composerCharacterSetting.trim().length > 60 ? "..." : ""}`)
-    if (composerOrgSetting.trim()) contextPreviewLines.push(`势力设定：已载入 ${composerOrgSetting.trim().slice(0, 60)}${composerOrgSetting.trim().length > 60 ? "..." : ""}`)
-    if (composerPowerSetting.trim()) contextPreviewLines.push(`能力体系：已载入 ${composerPowerSetting.trim().slice(0, 60)}${composerPowerSetting.trim().length > 60 ? "..." : ""}`)
-    if (composerForeshadowSetting.trim()) contextPreviewLines.push(`伏笔计划：已载入 ${composerForeshadowSetting.trim().slice(0, 60)}${composerForeshadowSetting.trim().length > 60 ? "..." : ""}`)
-    if (composerLocationSetting.trim()) contextPreviewLines.push(`地点设定：已载入 ${composerLocationSetting.trim().slice(0, 60)}${composerLocationSetting.trim().length > 60 ? "..." : ""}`)
-    setComposerContextPreview(contextPreviewLines)
 
-    let convId = outlineActiveConversationId
-    if (!convId) {
-      convId = outlineCreateConversation()
-      setComposerProgress((prev) => [...prev, "已创建“章纲与要求”对话会话。"])
-    }
-    outlineSetActiveConversation(convId)
-
-    const userMessage = { id: crypto.randomUUID(), role: "user" as const, content: prompt, sources: contextPreviewLines }
-    outlineAddMessage(convId, userMessage)
-    outlineAddMessage(convId, { id: crypto.randomUUID(), role: "assistant" as const, content: "", sources: contextPreviewLines })
-    outlineSetIsStreaming(true)
-    outlineSetStreamingContent("")
-    setComposerProgress((prev) => [...prev, "已将请求写入“章纲与要求”窗口。", "正在构建章节上下文包..."])
-
-    const historyMessages: ChatMessage[] = (useOutlineChatStore.getState().conversations.find((c) => c.id === convId)?.messages ?? [])
-      .filter((message) => (message.role === "user" || message.role === "assistant") && message.content.trim())
-      .map((message) => ({ role: message.role, content: message.content }))
-    let result = ""
-    try {
-      const llmMessages = [...historyMessages]
-      if (project) {
-        const chapterNumber = Number.parseInt(composerChapterNumber.trim(), 10)
-        const contextPack = await buildContextPack(
-          project.path,
-          prompt,
-          Number.isFinite(chapterNumber) && chapterNumber > 0 ? chapterNumber : undefined,
-        )
-        const novelConfig = useWikiStore.getState().novelConfig
-        const budget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
-        setComposerProgress((prev) => [...prev, "上下文包构建完成，正在请求模型生成正文..."])
-        llmMessages.unshift({
-          role: "system",
-          content: [
-            "你是一个专业的小说写作助手。请根据提供的小说上下文包和章节内容，协助用户进行小说创作。",
-            "",
-            "## 小说章节输出规则",
-            "- 如果用户要求生成、续写或改写章节，只输出可直接放入章节库的小说正文。",
-            "- 不要输出资料说明、创作说明、免责声明、后续建议、引用列表或隐藏 cited 注释。",
-            "- 不要在小说正文里写 [[资料名]]、[1]、[2] 这类资料引用标记。",
-            "- 资料只作为内部参考，不能把资料库缺失、基于现有资料等元信息写进章节。",
-            "",
-            contextPackToPrompt(contextPack, budget),
-          ].join("\n"),
-        })
-      }
-
-      await streamChat(llmConfig, llmMessages, {
-        onToken: (token) => {
-          result += token
-          outlineSetStreamingContent(result)
-        },
-        onDone: () => {
-          outlineReplaceLastAssistant(convId!, result, contextPreviewLines)
-          outlineSetStreamingContent("")
-          outlineSetIsStreaming(false)
-          setComposerProgress((prev) => [...prev, "生成完成，结果已显示在下方“章纲与要求”对话区。"])
-          setComposerSending(false)
-        },
-        onError: (error) => {
-          console.error("章纲写作失败:", error)
-          outlineReplaceLastAssistant(convId!, result || `错误: ${error.message}`, contextPreviewLines)
-          outlineSetStreamingContent("")
-          outlineSetIsStreaming(false)
-          setComposerProgress((prev) => [...prev, `生成失败：${error.message}`])
-          setComposerSending(false)
-        },
-      })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      outlineReplaceLastAssistant(convId!, `错误: ${message}`, contextPreviewLines)
-      outlineSetStreamingContent("")
-      outlineSetIsStreaming(false)
-      outlineRemoveLastMessage(convId!)
-      outlineAddMessage(convId!, { id: crypto.randomUUID(), role: "assistant", content: `错误: ${message}`, sources: contextPreviewLines })
-      setComposerProgress((prev) => [...prev, `发送异常：${message}`])
-      setComposerSending(false)
-    }
-  }, [llmConfig, outlineActiveConversationId, outlineCreateConversation, outlineSetActiveConversation, outlineAddMessage, outlineReplaceLastAssistant, outlineRemoveLastMessage, outlineSetStreamingContent, outlineSetIsStreaming, project, composerChapterNumber, composerChapterTitle, composerStoryGoal, composerPerspectiveChar, composerIncludeElements, composerExcludeElements, composerStyleReq, composerModificationReq, composerOutline, composerCharacterSetting, composerOrgSetting, composerPowerSetting, composerForeshadowSetting, composerLocationSetting])
+    // 跨面板跳转：与章纲细纲的“去写正文”按钮同一机制——把请求预填进「写作对话」输入框，
+    // 由用户确认发送后走完整写作链路（深度写作/写作任务模型），生成结果可一键保存到章节库。
+    // 旧实现直接在“章纲与要求”对话里用主对话模型生成正文：模型配置错位（未走写作任务模型），
+    // 且正文落在章纲窗口无法保存为章节，用户以为写好了正文实际拿不到可用内容。
+    setShowChapterComposer(false)
+    useChatStore.getState().setPendingInput(prompt)
+    useWikiStore.getState().setChatExpanded(true)
+  }, [llmConfig, composerChapterNumber, composerChapterTitle, composerStoryGoal, composerPerspectiveChar, composerIncludeElements, composerExcludeElements, composerStyleReq, composerModificationReq, composerOutline, composerCharacterSetting, composerOrgSetting, composerPowerSetting, composerForeshadowSetting, composerLocationSetting])
 
   return (
     <div className="flex h-full flex-col">

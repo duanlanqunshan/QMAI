@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { createDeepThinkingStreamRenderer } from "./deep-thinking-stream"
+import {
+  createDeepThinkingStreamRenderer,
+  formatDeepChapterFailureSummary,
+  formatDeepChapterStageOutput,
+} from "./deep-thinking-stream"
 
 describe("deep thinking stream renderer", () => {
   it("updates the same stage in place instead of appending duplicate thinking blocks", () => {
@@ -23,5 +27,15 @@ describe("deep thinking stream renderer", () => {
     expect(content).toContain("<think>\n## 阶段1：上下文分析")
     expect(content).toContain("<think>\n## 阶段2：写作任务书")
     expect(content.endsWith("正文内容")).toBe(true)
+  })
+
+  it("formats complete stage snapshots and a deduplicated failure summary", () => {
+    expect(formatDeepChapterStageOutput("阶段3·正文初稿", "完整正文")).toBe(
+      "## 阶段3·正文初稿\n完整正文",
+    )
+    expect(formatDeepChapterFailureSummary(["阶段2·任务书", "阶段3·初稿", "阶段2·任务书"])).toBe(
+      "已完成阶段：阶段2·任务书、阶段3·初稿。完整产物保留在上方折叠块中。",
+    )
+    expect(formatDeepChapterFailureSummary([])).toBe("已完成阶段：暂无可恢复的阶段产物。")
   })
 })

@@ -15,6 +15,7 @@ import { rerankCandidates } from "@/lib/rerank"
 import type { FileNode } from "@/types/wiki"
 import { DataSourceRegistry, type ContextLoadContext } from "./context-data-source"
 import { getAllDataSources } from "./context-data-sources"
+import { buildEntityIndex, extractChapterEntities, createEmptyEntityScope, type EntityScope } from "./entity-scope"
 
 const SECTION_PRIORITY: Record<string, number> = {
   "当前任务": 1,
@@ -31,9 +32,10 @@ const SECTION_PRIORITY: Record<string, number> = {
   "角色认知状态": 12,
   "相关地点/组织/物品": 13,
   "相关记忆检索": 14,
-  "修改反馈": 15,
-  "下一章推进建议": 16,
-  "写作风格": 17,
+  "图谱关联节点": 15,
+  "最近检查待修正项": 16,
+  "下一章推进建议": 17,
+  "写作风格": 18,
 }
 
 export interface ContextPack {
@@ -51,6 +53,7 @@ export interface ContextPack {
   terminologyGuard: string
   relatedSettings: string
   canonRules: string
+  characterBios: string
   writingStyle: string
   searchResults: string
   graphSearchResults: string
@@ -58,6 +61,54 @@ export interface ContextPack {
   mustAvoid: string
   nextChapterAdvice: string
   revisionDirectives: string
+}
+
+export interface ContextPackReport {
+  title: string
+  items: ContextPromptReportItem[]
+}
+
+export interface ContextPromptReportItem {
+  title: string
+  status: "injected" | "missing" | "truncated" | "not-injected"
+  chars: number
+  detail?: string
+}
+
+export interface ContextPromptResult {
+  prompt: string
+  items: ContextPromptReportItem[]
+  missing: string[]
+  taskGoalMissing: boolean
+}
+
+/** 构建字符预算的上下文提示，同时保留已有 token 预算接口。 */
+export function buildContextPromptForBudget(pack: ContextPack, characterBudget?: number): ContextPromptResult {
+  if (!characterBudget || characterBudget <= 0) return contextPackToPromptWithReport(pack)
+  const report = contextPackToPromptWithReport(pack, Math.floor(characterBudget / 4))
+  return {
+    ...report,
+    prompt: report.prompt.slice(0, characterBudget),
+    items: createContextPromptReportItems(
+      FIELD_CONFIGS.flatMap((config) => {
+        const content = pack[config.fieldKey] as string | string[]
+        const hasContent = Array.isArray(content) ? content.length > 0 : Boolean(content)
+        return hasContent ? [{ title: i18n.t(config.titleKey), content }] : []
+      }),
+      report.prompt.slice(0, characterBudget),
+    ),
+  }
+}
+
+/** 加载项目小说上下文，并返回真实注入情况。 */
+export async function buildOutlineAssistantContext(
+  projectPath: string,
+  task: string,
+  characterBudget?: number,
+): Promise<{ prompt: string; report: ContextPackReport }> {
+  const pack = await buildContextPack(projectPath, task)
+  const result = buildContextPromptForBudget(pack, characterBudget)
+  return { prompt: result.prompt, report: { title: "小说项目资料", items: result.items } }
 }
 
 export async function buildContextPack(
@@ -109,18 +160,43 @@ async function buildLoadContext(
     }
   }
   
+  const effectiveChapterNumber = chapterNumber ?? extractChapterNumberFromTask(task)
+  const entityScope = await resolveChapterEntityScope(projectPath, task, effectiveChapterNumber)
+
   return {
     projectPath,
     task,
-    chapterNumber: chapterNumber ?? extractChapterNumberFromTask(task),
+    chapterNumber: effectiveChapterNumber,
     selectedFile,
     selectedFrontmatter,
+    entityScope,
     config: {
       recentSummaryWindow: novelConfig.recentSummaryWindow > 0 ? novelConfig.recentSummaryWindow : 8,
       searchTopK: novelConfig.searchTopK > 0 ? novelConfig.searchTopK : 5,
       snapshotLookback: 3,
       revisionFeedbackWindowConfig,
     },
+  }
+}
+
+async function resolveChapterEntityScope(projectPath: string, task: string, chapterNumber?: number): Promise<EntityScope> {
+  try {
+    const index = await buildEntityIndex(projectPath)
+    if (index.entries.length === 0) return createEmptyEntityScope()
+    const chapterOutline = chapterNumber ? await readChapterOutlineContent(projectPath, chapterNumber).catch(() => "") : ""
+    let recentSummaries: string[] = []
+    if (chapterNumber) {
+      try {
+        const numbers = (await listSnapshots(projectPath)).filter((number) => number < chapterNumber).slice(-3)
+        const snapshots = await Promise.all(numbers.map((number) => loadSnapshot(projectPath, number)))
+        recentSummaries = snapshots.filter((snapshot): snapshot is ChapterSnapshot => Boolean(snapshot)).map((snapshot) => snapshot.summary)
+      } catch {
+        recentSummaries = []
+      }
+    }
+    return extractChapterEntities({ index, chapterOutline, task, recentSummaries })
+  } catch {
+    return createEmptyEntityScope()
   }
 }
 
@@ -202,6 +278,7 @@ async function buildContextPackFromRawData(
       rawData.snapshots?.characterStates,
       rawData.cognitionText,
     ], "\n\n"),
+    entityScope: context.entityScope,
   })
 
   return {
@@ -219,11 +296,12 @@ async function buildContextPackFromRawData(
     terminologyGuard: rawData.terminologyGuard,
     relatedSettings: rawData.relatedSettings,
     canonRules: rawData.canonRules,
+    characterBios: rawData.characterBios ?? "",
     writingStyle: rawData.writingStyle,
     searchResults: rawData.searchResults,
     graphSearchResults: rawData.graphSearchResults,
     mustDo: buildMustDo(chapterGoal, previousChapterEnding, foreshadowingStates),
-    mustAvoid: buildMustAvoid(rawData.canonRules, timeline, characterStates),
+    mustAvoid: buildMustAvoid(rawData.canonRules, timeline, characterStates, rawData.characterBios ?? ""),
     nextChapterAdvice: buildNextChapterAdvice({
       chapterGoal,
       recentSummaries,
@@ -307,11 +385,12 @@ export function buildMustDo(chapterGoal: string, previousChapterEnding: string, 
   return items.join("\n")
 }
 
-export function buildMustAvoid(canonRules: string, timeline: string, characterStates: string): string {
+export function buildMustAvoid(canonRules: string, timeline: string, characterStates: string, characterBios: string = ""): string {
   const items: string[] = []
   if (canonRules.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.canonRules", { value: canonRules.trim() }))
   if (timeline.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.timeline", { value: timeline.trim() }))
   if (characterStates.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.characterStates", { value: characterStates.trim() }))
+  if (characterBios.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.characterBios", { value: characterBios.trim() }))
   return items.join("\n")
 }
 
@@ -368,6 +447,7 @@ function emptyPack(task: string): ContextPack {
     terminologyGuard: "",
     relatedSettings: "",
     canonRules: "",
+    characterBios: "",
     writingStyle: "",
     searchResults: "",
     graphSearchResults: "",
@@ -378,7 +458,86 @@ function emptyPack(task: string): ContextPack {
   }
 }
 
+interface OutlineCategoryConfig {
+  category: string
+  outlineType?: string
+  keywords: RegExp
+  label: string
+  budgetChars: number
+}
+
+const OUTLINE_CATEGORY_CONFIGS: OutlineCategoryConfig[] = [
+  { category: "story", outlineType: "story-outline", keywords: /总大纲|故事大纲|剧情总纲|story outline|overall outline/i, label: "总大纲", budgetChars: 6000 },
+  { category: "chapter", outlineType: "chapter-outline", keywords: /章节细纲|章纲|分章大纲|chapter outline/i, label: "章节细纲", budgetChars: 4000 },
+  { category: "characters", keywords: /人物小传|人物设定|角色设定|character brief|character profile/i, label: "人物小传", budgetChars: 5000 },
+  { category: "locations", keywords: /地点设定|场景设定|地图设定|location|place setting/i, label: "地点设定", budgetChars: 4000 },
+  { category: "organizations", keywords: /组织势力|势力设定|阵营|组织设定|faction|organization/i, label: "势力设定", budgetChars: 3000 },
+  { category: "power-system", keywords: /金手指|能力体系|力量体系|规则体系|power system|ability system/i, label: "能力体系", budgetChars: 4000 },
+  { category: "foreshadowing", keywords: /伏笔计划|伏笔|回收计划|foreshadow/i, label: "伏笔计划", budgetChars: 3000 },
+]
+
+function classifyOutlineFile(fileName: string, content: string, folderName: string): OutlineCategoryConfig | null {
+  const fm = parseFrontmatter(content).frontmatter as Record<string, unknown> | null
+  const category = typeof fm?.outline_category === "string" ? fm.outline_category.trim() : ""
+  const outlineType = typeof fm?.outline_type === "string" ? fm.outline_type.trim() : ""
+  if (category) {
+    const match = OUTLINE_CATEGORY_CONFIGS.find((config) => config.category === category)
+    if (match) return match
+  }
+  if (outlineType) {
+    const match = OUTLINE_CATEGORY_CONFIGS.find((config) => config.outlineType === outlineType)
+    if (match) return match
+    if (outlineType === "volume-outline") return null
+  }
+  const byFolder = OUTLINE_CATEGORY_CONFIGS.find((config) => folderName.includes(config.label))
+    ?? (folderName.includes("分卷大纲") || folderName.includes("卷纲") ? OUTLINE_CATEGORY_CONFIGS.find((config) => config.category === "volume") : undefined)
+  if (byFolder) return byFolder
+  const combined = `${folderName}\n${fileName.toLowerCase()}\n${content.slice(0, 4000)}`
+  return OUTLINE_CATEGORY_CONFIGS.find((config) => config.keywords.test(combined)) ?? null
+}
+
+export interface OutlineReadingResult {
+  text: string
+  diagnostics: Array<{ label: string; fileCount: number; charCount: number }>
+}
+
 export async function readOutlineContent(pp: string): Promise<string> {
+  return (await readOutlineContentCategorized(pp)).text
+}
+
+export async function readOutlineContentCategorized(pp: string): Promise<OutlineReadingResult> {
+  const diagnostics: OutlineReadingResult["diagnostics"] = []
+  const groups = new Map<string, { label: string; files: Array<{ name: string; content: string }> }>()
+  try {
+    const files = flattenOutlineMarkdownFiles(await listDirectory(`${pp}/wiki/outlines`))
+    for (const file of files) {
+      const content = await readFile(file.path).catch(() => "")
+      if (!content.trim()) continue
+      const folderName = file.path.replace(/\\/g, "/").split("/wiki/outlines/")[1]?.split("/")[0] ?? ""
+      const category = classifyOutlineFile(file.name, content, folderName)
+      if (!category) continue
+      if (!groups.has(category.category)) groups.set(category.category, { label: category.label, files: [] })
+      groups.get(category.category)!.files.push({ name: file.name, content })
+    }
+  } catch {
+    return readOutlineContentFallback(pp)
+  }
+  if (groups.size === 0) return readOutlineContentFallback(pp)
+
+  const sections: string[] = []
+  for (const config of OUTLINE_CATEGORY_CONFIGS) {
+    // 当前章细纲与人物小传分别由专用数据源精准加载。
+    if (config.category === "chapter" || config.category === "volume" || config.category === "characters") continue
+    const group = groups.get(config.category)
+    if (!group) continue
+    const joined = group.files.map((file) => file.content).join("\n\n---\n\n").slice(0, config.budgetChars)
+    sections.push(`## ${group.label}\n\n${joined}`)
+    diagnostics.push({ label: group.label, fileCount: group.files.length, charCount: joined.replace(/\s+/g, "").length })
+  }
+  return { text: sections.join("\n\n"), diagnostics }
+}
+
+async function readOutlineContentFallback(pp: string): Promise<OutlineReadingResult> {
   try {
     const results = await searchWiki(pp, "outline type:outline")
     if (results.length > 0) {
@@ -391,10 +550,11 @@ export async function readOutlineContent(pp: string): Promise<string> {
           }
         }),
       )
-      return joinNonEmpty(contents, "\n\n---\n\n").slice(0, 12000)
+      const text = joinNonEmpty(contents, "\n\n---\n\n").slice(0, 12000)
+      return { text, diagnostics: [{ label: "大纲(搜索召回)", fileCount: results.length, charCount: text.replace(/\s+/g, "").length }] }
     }
   } catch {}
-  return ""
+  return { text: "", diagnostics: [] }
 }
 
 function flattenOutlineMarkdownFiles(nodes: FileNode[]): FileNode[] {
@@ -402,9 +562,7 @@ function flattenOutlineMarkdownFiles(nodes: FileNode[]): FileNode[] {
   for (const node of nodes) {
     if (node.is_dir) {
       if (node.children) files.push(...flattenOutlineMarkdownFiles(node.children))
-      continue
-    }
-    if (node.name.toLowerCase().endsWith(".md")) files.push(node)
+    } else if (node.name.toLowerCase().endsWith(".md")) files.push(node)
   }
   return files
 }
@@ -1013,15 +1171,20 @@ const FIELD_CONFIGS: FieldConfig[] = [
   { titleKey: "novel.contextPack.cognitionStates", fieldKey: "cognitionStates" },
   { titleKey: "novel.contextPack.foreshadowingStates", fieldKey: "foreshadowingStates" },
   { titleKey: "novel.contextPack.timeline", fieldKey: "timeline" },
-  { titleKey: "novel.contextPack.mustAvoid.title", fieldKey: "terminologyGuard" },
+  { titleKey: "novel.contextPack.terminologyGuard", fieldKey: "terminologyGuard" },
   { titleKey: "novel.contextPack.relatedSettings", fieldKey: "relatedSettings" },
   { titleKey: "novel.contextPack.canonRules", fieldKey: "canonRules" },
+  { titleKey: "novel.contextPack.characterBios", fieldKey: "characterBios" },
   { titleKey: "novel.contextPack.writingStyle", fieldKey: "writingStyle" },
   { titleKey: "novel.contextPack.searchResults", fieldKey: "searchResults" },
   { titleKey: "novel.contextPack.graphSearchResults", fieldKey: "graphSearchResults" },
 ]
 
 export function contextPackToPrompt(pack: ContextPack, tokenBudget?: number): string {
+  return contextPackToPromptWithReport(pack, tokenBudget).prompt
+}
+
+export function contextPackToPromptWithReport(pack: ContextPack, tokenBudget?: number): ContextPromptResult {
   const sections: string[] = []
 
   sections.push(i18n.t("novel.contextPack.title"))
@@ -1059,15 +1222,96 @@ export function contextPackToPrompt(pack: ContextPack, tokenBudget?: number): st
   const fullPrompt = sections.join("\n")
 
   if (tokenBudget && tokenBudget > 0 && fullPrompt.length > tokenBudget) {
-    const estimatedTokens = Math.ceil(fullPrompt.length / 4)
-    if (estimatedTokens <= tokenBudget) return fullPrompt
-    const targetChars = tokenBudget * 4
-    const headChars = Math.floor(targetChars * 0.4)
-    const tailChars = targetChars - headChars
-    return fullPrompt.slice(0, headChars) + "\n\n[...上下文已按Token预算裁剪...]\n\n" + fullPrompt.slice(-tailChars)
+    const targetChars = tokenBudget
+    const taskBlock = `${i18n.t("novel.contextPack.title")}\n\n${i18n.t("novel.contextPack.currentTask")}\n${pack.task}`
+    if (taskBlock.length >= targetChars) {
+      const prompt = taskBlock.slice(0, targetChars)
+      return {
+        prompt,
+        items: createContextPromptReportItems(fieldSections, prompt),
+        missing: getMissingContextFieldTitles(pack),
+        taskGoalMissing: !pack.chapterGoal.trim() && !pack.outline.trim(),
+      }
+    }
+    const ordered = [...fieldSections].sort((a, b) =>
+      (SECTION_PRIORITY[a.title.replace(/^##\s*/, "")] ?? 999) -
+      (SECTION_PRIORITY[b.title.replace(/^##\s*/, "")] ?? 999))
+    const selected: typeof ordered = []
+    const omitted: string[] = []
+    const omittedTitle = "## 省略区块"
+    const taskPrefix = `${taskBlock}\n\n`
+    const omissionPrefix = `\n\n${omittedTitle}\n`
+    const availableSectionChars = Math.max(0, targetChars - taskPrefix.length - (ordered.length ? omissionPrefix.length : 0) - (ordered.length ? 2 : 0))
+    let remainingSectionChars = availableSectionChars
+    for (const section of ordered) {
+      const content = Array.isArray(section.content) ? section.content.join("\n") : section.content
+      const sectionChars = section.title.length + content.length + 3
+      const existingOmissionChars = omitted.length ? 0 : omissionPrefix.length
+      if (sectionChars <= remainingSectionChars - existingOmissionChars) {
+        selected.push(section)
+        remainingSectionChars -= sectionChars
+        continue
+      }
+
+      const partialChars = remainingSectionChars - existingOmissionChars - section.title.length - 1
+      if (partialChars > 0 && omitted.length === 0) {
+        selected.push({ ...section, content: content.slice(0, partialChars) })
+        remainingSectionChars = 0
+      }
+      omitted.push(section.title.replace(/^##\s*/, ""))
+    }
+
+    const buildPrompt = () => {
+      const result = [taskBlock, ...selected.map(({ title, content }) => `${title}\n${Array.isArray(content) ? content.join("\n") : content}`)]
+      if (omitted.length) result.push(`${omittedTitle}\n${omitted.map((title) => `- ${title}`).join("\n")}`)
+      return result.join("\n\n")
+    }
+    let prompt = buildPrompt()
+    if (prompt.length > targetChars) {
+      const marker = "\n\n## 省略区块"
+      const taskText = taskBlock.slice(0, Math.max(0, targetChars - marker.length))
+      prompt = `${taskText}${marker.slice(0, Math.max(0, targetChars - taskText.length))}`
+      selected.splice(0)
+    }
+    return {
+      prompt,
+      items: createContextPromptReportItems(fieldSections, prompt),
+      missing: getMissingContextFieldTitles(pack),
+      taskGoalMissing: !pack.chapterGoal.trim() && !pack.outline.trim(),
+    }
   }
 
-  return fullPrompt
+  return {
+    prompt: fullPrompt,
+    items: createContextPromptReportItems(fieldSections, fullPrompt),
+    missing: getMissingContextFieldTitles(pack),
+    taskGoalMissing: !pack.chapterGoal.trim() && !pack.outline.trim(),
+  }
+}
+
+function createContextPromptReportItems(
+  allSections: Array<{ title: string; content: string | string[] }>,
+  prompt: string,
+): ContextPromptReportItem[] {
+  return allSections.map(({ title, content }) => {
+    const contentText = Array.isArray(content) ? content.join("\n") : content
+    const titleIndex = prompt.indexOf(title)
+      const nextSectionIndex = titleIndex >= 0 ? prompt.indexOf("\n\n## ", titleIndex + title.length) : -1
+      const contentIndex = titleIndex >= 0 ? titleIndex + title.length + 1 : -1
+    const sectionEnd = nextSectionIndex >= 0 ? nextSectionIndex : prompt.length
+    const sectionBody = contentIndex >= 0 ? prompt.slice(contentIndex, sectionEnd) : ""
+    const injectedChars = contentIndex >= 0 ? Math.min(contentText.length, sectionBody.length) : 0
+    const isIncluded = contentText.length === 0 ? titleIndex >= 0 : injectedChars > 0
+    return {
+      title: title.replace(/^##\s*/, ""),
+      status: !isIncluded ? "not-injected" : injectedChars < contentText.length ? "truncated" : "injected",
+      chars: injectedChars,
+    }
+  })
+}
+
+function getMissingContextFieldTitles(pack: ContextPack): string[] {
+  return pack.chapterGoal.trim() || pack.outline.trim() ? [] : ["当前章节目标/章纲"]
 }
 
 /**
@@ -1089,6 +1333,7 @@ function fallbackContextPack(context: ContextLoadContext): ContextPack {
     terminologyGuard: "",
     relatedSettings: "",
     canonRules: "",
+    characterBios: "",
     writingStyle: "",
     searchResults: "",
     graphSearchResults: "",

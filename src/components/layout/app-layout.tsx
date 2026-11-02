@@ -216,22 +216,28 @@ export function AppLayout({ onSwitchProject }: AppLayoutProps) {
           onSwitchProject={onSwitchProject}
         />
         <div ref={containerRef} className="flex min-w-0 flex-1 overflow-hidden">
-        {!isSettings && !sidebarCollapsed && (
-          <>
-            <div
-              className="flex shrink-0 flex-col overflow-hidden border-r"
-              style={{ width: leftWidth }}
-            >
-              <div className="flex-1 overflow-hidden">
-                <SidebarPanel />
-              </div>
-              <ActivityPanel />
+        {/* 设置页时 CSS 隐藏侧栏，而非卸载，避免返回写作页时
+            SidebarPanel / KnowledgeTree / ActivityPanel 重挂载丢失状态
+            (Bug fix: 进入模型设置后返回写作页面，左侧目录和正文区域变空) */}
+        {!sidebarCollapsed && (
+          <div
+            className="flex shrink-0 flex-col overflow-hidden border-r"
+            style={{
+              width: leftWidth,
+              display: isSettings ? "none" : "flex",
+            }}
+          >
+            <div className="flex-1 overflow-hidden">
+              <SidebarPanel />
             </div>
-            <div
-              className="w-1.5 shrink-0 cursor-col-resize bg-border/40 transition-colors hover:bg-primary/30 active:bg-primary/40"
-              onMouseDown={startDrag("left")}
-            />
-          </>
+            <ActivityPanel />
+          </div>
+        )}
+        {!sidebarCollapsed && !isSettings && (
+          <div
+            className="w-1.5 shrink-0 cursor-col-resize bg-border/40 transition-colors hover:bg-primary/30 active:bg-primary/40"
+            onMouseDown={startDrag("left")}
+          />
         )}
         <div className="min-w-0 flex-1 overflow-hidden">
           <ErrorBoundary>

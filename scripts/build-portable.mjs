@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync, renameSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, statSync, writeFileSync, renameSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -8,54 +8,35 @@ const pkg = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"))
 
 const releaseExe = resolve(root, "src-tauri/target/release/qmai.exe")
 const portableDevExe = resolve(root, "src-tauri/target/portable-dev/qmai.exe")
-const sourceExe = existsSync(portableDevExe) ? portableDevExe : releaseExe
+const sourceExe = existsSync(releaseExe) ? releaseExe : portableDevExe
 const releasePdfium = resolve(root, "src-tauri/target/release/pdfium/pdfium.dll")
 const portableDevPdfium = resolve(root, "src-tauri/target/portable-dev/pdfium/pdfium.dll")
-const sourcePdfium = existsSync(portableDevPdfium) ? portableDevPdfium : releasePdfium
+const sourcePdfium = sourceExe === releaseExe ? releasePdfium : portableDevPdfium
 const outDir = resolve(root, "release-portable")
 const outExe = resolve(outDir, "QMaiWrite.exe")
 const outPdfium = resolve(outDir, "pdfium/pdfium.dll")
 const outSkillDir = resolve(outDir, "NvwaSKILL")
 const manifest = resolve(outDir, "version-info.json")
-const backupDir = resolve(root, "release-portable-backup")
+const backupDir = resolve("D:/opencode_default/备份/QMAI", `${new Date().toISOString().replace(/[:.]/g, "-")}_portable`)
 
 if (!existsSync(sourceExe)) {
   throw new Error(`未找到最新 EXE，请先运行 npm run tauri build：${sourceExe}`)
 }
 
-// 尝试安全清理输出目录
-try {
-  if (existsSync(backupDir)) {
-    try {
-      rmSync(backupDir, { recursive: true, force: true })
-    } catch {}
-  }
-  
-  if (existsSync(outDir)) {
-    // 先尝试重命名而不是直接删除
-    renameSync(outDir, backupDir)
-    try {
-      rmSync(backupDir, { recursive: true, force: true })
-    } catch {}
-  }
-} catch {}
+// 只备份，不删除旧版本或用户放入的文件。
+if (existsSync(outDir)) cpSync(outDir, backupDir, { recursive: true, errorOnExist: true, force: false })
 
 mkdirSync(outDir, { recursive: true })
 
 // 复制 exe，处理被占用的情况
 try {
   if (existsSync(outExe)) {
-    const backupExe = resolve(outDir, "QMaiWrite-old.exe")
-    try {
-      if (existsSync(backupExe)) {
-        rmSync(backupExe, { force: true })
-      }
-      renameSync(outExe, backupExe)
-    } catch {}
+    const backupExe = resolve(outDir, `QMaiWrite-old-${Date.now()}.exe`)
+    renameSync(outExe, backupExe)
   }
   cpSync(sourceExe, outExe)
 } catch (e) {
-  console.warn("警告：无法完全替换正在运行的 exe，保留旧版本，但已更新其他资源")
+  throw new Error("无法替换 EXE，请关闭正在运行的应用后重试。", { cause: e })
 }
 
 if (existsSync(sourcePdfium)) {
@@ -68,16 +49,13 @@ if (existsSync(sourcePdfium)) {
 // 复制 NvwaSKILL 文件夹到便携版目录
 const sourceSkillDir = resolve(root, "NvwaSKILL")
 if (existsSync(sourceSkillDir)) {
-  try {
-    rmSync(outSkillDir, { recursive: true, force: true })
-  } catch {}
   mkdirSync(outSkillDir, { recursive: true })
   cpSync(sourceSkillDir, outSkillDir, { recursive: true })
 }
 
 const exeStat = statSync(outExe)
 writeFileSync(manifest, JSON.stringify({
-  productName: "青幕AI写作",
+  productName: "墨客AI写作",
   version: pkg.version,
   builtAt: new Date().toISOString(),
   sourceExe,

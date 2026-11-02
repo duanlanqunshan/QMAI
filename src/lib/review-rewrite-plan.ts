@@ -1,4 +1,5 @@
 import type { ChatMessage } from "@/lib/llm-providers"
+import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import {
   rebuildChapterBody,
@@ -25,6 +26,7 @@ export interface ReviewRewriteIssue {
   secondaryEvidence?: string
   chapterContent: string
   directAnchors?: DashboardIssueAnchor[]
+  customWritingSkill?: string
 }
 
 export interface AppliedReviewRewriteEdit {
@@ -46,6 +48,8 @@ export function buildReviewRewritePlanMessages(issue: ReviewRewriteIssue): ChatM
       role: "system",
       content: [
         "你是长篇小说审稿编辑。",
+        buildHumanWritingDirective(issue.customWritingSkill),
+        "本任务仅对 replacement_text 的新正文应用文风；original_text 必须原样复制，JSON结构及说明字段不做文风改写。",
         "请根据审稿问题，找出当前章节中需要修改的一个或多个原文片段，并为每个片段给出替换后的正文。",
         "如果已给出可定位片段，请优先只修改这些片段；如果问题需要多处联动修改，可以补充其他必须修改的原文片段。",
         "不要整章重写，不要改变无关剧情事实、人物关系、时间线和关键设定。",

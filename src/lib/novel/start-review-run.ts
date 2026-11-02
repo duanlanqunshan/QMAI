@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { parseChapterMeta } from "@/lib/novel/chapter-meta"
-import { reviewChapter } from "@/lib/novel/review-adapter"
+import { reviewChapter, type ReviewLoadedContext } from "@/lib/novel/review-adapter"
 import { persistRevisionFeedbackForChapter, pickRevisionFeedbackFromReviewResults } from "@/lib/novel/revision-feedback"
 import { saveGenerationHistoryEntry } from "@/lib/novel/generation-history"
 import { getFileStem } from "@/lib/path-utils"
@@ -71,8 +71,6 @@ export async function startNovelReviewRun({
     running: true,
     results: [],
     modelName,
-    currentStageIndex: -1,
-    currentStageTitle: "",
     startedAtMs: Date.now(),
   })
   // 创建本次审稿的 AbortController，挂到 store 供 UI 点"停止审稿"时可调 abort()
@@ -90,16 +88,16 @@ export async function startNovelReviewRun({
       onThinking: (thinking) => {
         thinkingPublisher.publish(thinking)
       },
-      onStageChange: (stageIndex, stageTitle) => {
+      onContextLoaded: (ctx: ReviewLoadedContext) => {
         useWikiStore.getState().finishReviewRun(runId, {
           running: true,
-          currentStageIndex: stageIndex,
-          currentStageTitle: stageTitle,
+          loadedContext: ctx,
         })
       },
     }, controller.signal)
     thinkingPublisher.flush()
-    useWikiStore.getState().finishReviewRun(runId, { running: true, results, error: undefined })
+    // 审稿结果一出来就立即让 UI 进入完成态，不要为了等历史记录保存而误显示"正在审核中"
+    useWikiStore.getState().finishReviewRun(runId, { running: false, results, error: undefined })
     await saveGenerationHistoryEntry(projectPath, {
       kind: "review",
       title: target.chapterNumber ? t("novel.review.aiHistoryEntryTitle", { chapter: target.chapterNumber }) : t("novel.review.aiHistoryEntryTitleNoChapter"),
@@ -125,11 +123,11 @@ export async function startNovelReviewRun({
       || (error instanceof Error && error.message === "已停止生成")
     if (isUserStop) {
       useWikiStore.getState().finishReviewRun(runId, {
-        running: true,
+        running: false,
         error: t("novel.review.stopped"),
       })
     } else {
-      useWikiStore.getState().finishReviewRun(runId, { running: true, error: t("novel.review.runFailed") })
+      useWikiStore.getState().finishReviewRun(runId, { running: false, error: t("novel.review.runFailed") })
     }
   } finally {
     thinkingPublisher.flush()

@@ -3,8 +3,9 @@
  * 将原有的数据获取函数重构为数据源对象
  */
 
-import { readFile } from "@/commands/fs"
+import { readFile, listDirectory } from "@/commands/fs"
 import { searchWiki } from "@/lib/search"
+import type { FileNode } from "@/types/wiki"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { parseChapterMeta } from "./chapter-meta"
 import { listSnapshots, loadSnapshot, type ChapterSnapshot } from "./chapter-ingest"
@@ -291,7 +292,7 @@ export const relatedSettingsDataSource: DataSource<string> = {
       ]
       const results = await searchWiki(context.projectPath, Array.from(new Set(queryParts)).join(" "))
       if (results.length > 0) {
-        const candidates = await Promise.all(
+const candidates = await Promise.all(
           results.slice(0, 20).map(async (result) => {
             const content = await readFile(result.path).catch(() => "")
             if (!content) return null
@@ -299,6 +300,7 @@ export const relatedSettingsDataSource: DataSource<string> = {
             const title = result.title || result.path.split("/").pop() || ""
             const score = scoreSettingCandidate(frontmatter, contextTags, contextStatuses)
               + scoreSettingRelevance(title, content, context.task, chapterOutline, context.chapterNumber)
+              + scoreEntityScopeRelevance(title, content, context.entityScope)
             return { content, score }
           }),
         )
@@ -358,7 +360,7 @@ function scoreSettingRelevance(
   content: string,
   task: string,
   chapterOutline: string,
-  chapterNumber?: number,
+chapterNumber?: number,
 ): number {
   const titleLower = title.toLowerCase()
   const contentLower = content.toLowerCase()
@@ -383,6 +385,35 @@ function scoreSettingRelevance(
 }
 
 /**
+ * P2-9：本章相关地点/组织/物品的候选大幅加权。
+ * 作用在 relatedSettings 的候选排序上 —— 本章明确出现的实体的设定卡
+ * 会被排到最前（+20 分/命中），确保它们在 top-3 截断前不被无关设定挤掉。
+ */
+function scoreEntityScopeRelevance(
+  title: string,
+  content: string,
+  scope: import("./entity-scope").EntityScope | undefined,
+): number {
+  if (!scope || scope.isEmpty()) return 0
+  const haystack = normalizeSettingText([title, content].join("\n"))
+  let score = 0
+  const bump = (name: string) => {
+    const n = normalizeSettingText(name)
+    if (!n) return
+    if (haystack.includes(n)) score += 20
+  }
+  scope.locations.forEach(bump)
+  scope.organizations.forEach(bump)
+  scope.items.forEach(bump)
+  scope.powers.forEach(bump)
+  return score
+}
+
+function normalizeSettingText(value: string): string {
+  return value.replace(/[\s，。、『』《》：:；;,.!?！？\-·"'“”（）()]+/g, "").toLowerCase()
+}
+
+/**
  * 正史规则数据源
  */
 export const canonRulesDataSource: DataSource<string> = {
@@ -392,12 +423,131 @@ export const canonRulesDataSource: DataSource<string> = {
     try {
       const results = await searchWiki(context.projectPath, "canon 正史 rule 规则")
       if (results.length > 0) {
-        const content = await readFile(results[0].path)
+        // P2-9：有多份正史/规则文件时，优先取与本章能力/势力实体相关的那份。
+        let best = results[0]
+        const scope = context.entityScope
+        if (scope && !scope.isEmpty() && results.length > 1) {
+          let bestScore = -1
+          for (const result of results) {
+            const content = await readFile(result.path).catch(() => "")
+            const haystack = normalizeSettingText([result.title, content].join("\n"))
+            let score = 0
+            scope.powers.forEach((name) => { if (normalizeSettingText(name) && haystack.includes(normalizeSettingText(name))) score += 3 })
+            scope.organizations.forEach((name) => { if (normalizeSettingText(name) && haystack.includes(normalizeSettingText(name))) score += 2 })
+            if (score > bestScore) { bestScore = score; best = result }
+          }
+          if (bestScore <= 0) best = results[0]
+        }
+        const content = await readFile(best.path)
         return content.slice(0, 2000)
       }
     } catch {}
     return ""
   },
+}
+
+/**
+ * 角色小传硬约束数据源
+ * 从 wiki/outlines/人物小传 卡的【基础信息】段提取，作为不可漂移的硬属性锁。
+ * 与 entity 网络静态字段缺失互补 —— entity 项不记录 "24岁" 这类形容词级静态属性，
+ * 仅此数据源能保证 buildMustAvoid 拿到人物小传锁定的整段硬基线。
+ *
+ * 直读目录而非 searchWiki("outline_category:characters")：后者 tokenizeQuery 会把它
+ * 拆成 outline/category/characters 三个词做正文全文匹配，而小传正文通常不含这些词，
+ * 导致检索恒空（“有资料却没送进 Prompt”）。
+ */
+export const characterBioDataSource: DataSource<string> = {
+  name: "characterBios",
+  priority: 11.5,
+  async load(context: ContextLoadContext): Promise<string> {
+    try {
+      const files = await listCharacterBioFiles(context.projectPath)
+      if (files.length === 0) return ""
+
+      const items: string[] = []
+      for (const file of files) {
+        const content = await readFile(file.path).catch(() => "")
+        if (!content.trim()) continue
+
+        // 角色名：优先 frontmatter.title，退而求其次正文 H1，再退回文件名
+        const fm = parseFrontmatter(content).frontmatter
+        let name = (fm?.title as string) || ""
+        if (!name) {
+          const h1 = content.match(/^#\s+(.+?)\s*$/m)
+          if (h1) name = h1[1].trim()
+        }
+        if (!name) name = file.name.replace(/\.md$/i, "").trim()
+        if (!name) continue
+
+        // P2-9：按本章实体裁剪 —— 本章明确出现的人物才注入硬约束。
+        // scope 为空（细纲不带人名等）时退化为全量注入，保底不漏。
+        const scope = context.entityScope
+        if (scope && scope.has("character") && !scope.characters.has(name)) {
+          continue
+        }
+
+        const baseInfo = extractCharacterBaseInfo(content)
+        if (!baseInfo) continue
+
+        items.push(`${name}：${baseInfo}`)
+      }
+      return items.join("\n")
+    } catch {
+      return ""
+    }
+  },
+}
+
+function flattenMarkdownFiles(nodes: FileNode[]): FileNode[] {
+  const files: FileNode[] = []
+  for (const node of nodes) {
+    if (node.is_dir) {
+      if (node.children) files.push(...flattenMarkdownFiles(node.children))
+      continue
+    }
+    if (node.name.toLowerCase().endsWith(".md")) files.push(node)
+  }
+  return files
+}
+
+async function listCharacterBioFiles(projectPath: string): Promise<FileNode[]> {
+  const pp = projectPath.replace(/\\/g, "/")
+  try {
+    const tree = await listDirectory(`${pp}/wiki/outlines`)
+    return flattenMarkdownFiles(tree).filter((file) => {
+      const folderName = file.path.replace(/\\/g, "/").split("/wiki/outlines/")[1]?.split("/")[0] ?? ""
+      return /人物|角色|小传/.test(folderName) || /人物|角色/.test(file.name)
+    })
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 提取人物小传硬基线（兼容双格式，不改用户数据）：
+ *  1) 命中【基础信息】…【…】 段 → 取该段；
+ *  2) 无【基础信息】段（如主角这张用 **身份** / ### 一句话标签 等）→ 退化取标题下
+ *     「**…**」加粗键值行 + 一到两个 ### 标题段落，拼成基线。
+ */
+function extractCharacterBaseInfo(content: string): string {
+  const body = parseFrontmatter(content).body
+
+  const bracketMatch = body.match(/【基础信息】\s*\n([\s\S]*?)(?:\n【|$)/)
+  if (bracketMatch) {
+    const text = bracketMatch[1].trim()
+    if (text) return text
+  }
+
+  const lines: string[] = []
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim()
+    if (/^\*\*.+?\*\*\s*(：|:)?\s*.+/.test(trimmed)) {
+      lines.push(trimmed.replace(/\*\*/g, ""))
+    }
+  }
+  if (lines.length > 0) return lines.join("；")
+
+  return ""
 }
 
 /**
@@ -521,6 +671,7 @@ export function getAllDataSources(): DataSource<any>[] {
     terminologyGuardDataSource,
     relatedSettingsDataSource,
     canonRulesDataSource,
+    characterBioDataSource,
     writingStyleDataSource,
     searchResultsDataSource,
     graphSearchResultsDataSource,

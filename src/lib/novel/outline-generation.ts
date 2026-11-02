@@ -212,6 +212,7 @@ function emptyOutlineContextPack(task: string): ContextPack {
     terminologyGuard: "",
     relatedSettings: "",
     canonRules: "",
+    characterBios: "",
     writingStyle: "",
     searchResults: "",
     graphSearchResults: "",

@@ -1,12 +1,11 @@
 import { useState, useEffect } from "react"
 import {
-  FileText, FolderOpen, Search, Network, Brain, Settings, ArrowLeftRight, Sun, Moon, Monitor, Trash2, Sparkles, LayoutDashboard, Inbox,
+  FileText, FolderOpen, Search, Network, Brain, Settings, ArrowLeftRight, Sun, Moon, Monitor, Trash2, Sparkles, LayoutDashboard, Inbox, Feather,
 } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useTranslation } from "react-i18next"
-import logoImg from "@/assets/QM-LOGO.png"
 import type { WikiState } from "@/stores/wiki-store"
 import { saveTheme } from "@/lib/project-store"
 
@@ -163,17 +162,15 @@ export function IconSidebar({ onToggleSidebar, onOpenSidebar, onSwitchProject }:
   return (
     <TooltipProvider delay={300}>
       <div className="flex h-full w-12 flex-col items-center border-r bg-muted/50 py-2">
+        {/* 顶部：折叠/展开侧栏。用与下方功能导航同风格的线性图标（Feather 羽毛笔，
+            呼应"墨客写作"），不再复用产品标识位图——产品标识只出现在窗口/任务栏图标。 */}
         <button
           type="button"
           onClick={onToggleSidebar}
-          className="mb-2 flex items-center justify-center rounded-md p-0.5 transition-colors hover:bg-accent/50"
+          className="mb-2 flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
           title={t("iconSidebar.toggleSidebar")}
         >
-          <img
-            src={logoImg}
-            alt={t("iconSidebar.logoAlt")}
-            className="h-6 w-6 rounded-[22%]"
-          />
+          <Feather className="h-5 w-5" />
         </button>
         {/* Top: main nav items */}
         <div className="flex flex-1 flex-col items-center gap-1">

@@ -71,6 +71,13 @@ export async function deleteFile(path: string): Promise<void> {
   return invoke("delete_file", { path })
 }
 
+export async function renamePath(source: string, destination: string): Promise<void> {
+  if (!isTauri()) {
+    return getWebFs().renamePath(source, destination)
+  }
+  return invoke<void>("rename_path", { source, destination })
+}
+
 export async function findRelatedWikiPages(
   projectPath: string,
   sourceName: string

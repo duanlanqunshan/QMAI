@@ -1,6 +1,6 @@
 {
   "app": {
-    "title": "青幕AI写作",
+    "title": "墨客AI写作",
     "subtitle": "AI writing system for long-form novels",
     "newProject": "New Project",
     "openProject": "Open Project",
@@ -216,7 +216,7 @@
   },
   "iconSidebar": {
     "toggleSidebar": "Expand or collapse chapter sidebar",
-    "logoAlt": "Qingmu AI Writing",
+    "logoAlt": "Moke AI Writing",
     "modelConnected": "Model connected",
     "modelChecking": "Checking model connection...",
     "modelDisconnected": "Model connection failed, check settings",
@@ -692,11 +692,6 @@
       "contactSupport": {
         "title": "Contact & Support",
         "description": "Use these channels to send feedback, discuss usage, or support ongoing maintenance.",
-        "contact": {
-          "title": "Add WeChat",
-          "description": "Scan to add the author on WeChat for feedback and usage discussion.",
-          "alt": "WeChat contact QR code"
-        },
         "donation": {
           "title": "Donation Channels",
           "description": "Optional donations help support maintenance and future updates.",
@@ -818,7 +813,26 @@
         "legacyPromptBody": "This project has {{count}} records in the old page-level vector store. The new chunk-level index retrieves better, but needs a one-time re-embed. Click 'Reindex all pages' to upgrade.",
         "dropLegacy": "Delete legacy index",
         "dropLegacyDone": "Legacy index deleted.",
-        "testSuccessWithDimensions": "Embedding model test passed: {{model}} ({{dimensions}} dims)"
+        "testSuccessWithDimensions": "Embedding model test passed: {{model}} ({{dimensions}} dims)",
+        "providerLabel": "Model source",
+        "providerApi": "Online API service",
+        "providerLocal": "Local model (ONNX, offline)",
+        "providerHint": "Online API calls an HTTP endpoint; local model loads a transformers.js-compatible ONNX model directory from this computer and runs fully offline.",
+        "localDesktopOnly": "Local ONNX models are desktop-only.",
+        "localModelDir": "Local model directory",
+        "localModelDirHint": "Accepts HuggingFace hub cache dirs (models--org--name/snapshots/...), a single models-- dir, or a model root containing onnx/ and tokenizer.json.",
+        "browseDir": "Browse…",
+        "probing": "Probing model directory…",
+        "probeReady": "Model ready: {{file}} (dtype: {{dtype}}).",
+        "probeMissing": "Required files are missing; the model cannot load yet.",
+        "probeMissingRequired": "Missing: {{files}}",
+        "probeNoWeights": "No ONNX weight file found (e.g. model_quantized.onnx).",
+        "probeInvalid": "No recognizable model structure found (needs tokenizer.json and ONNX weights).",
+        "probeRoot": "Model root: {{dir}}",
+        "fixMissing": "Fetch missing files from HuggingFace",
+        "localPerfHint": "Note: GPU (WebGPU) acceleration is preferred with automatic CPU fallback; first load may take a dozen seconds and indexing is slower than an online API. Output is in the same vector space as the same model served via API.",
+        "deviceWebgpu": "GPU accelerated (WebGPU)",
+        "deviceWasm": "CPU"
       },
       "rerank": {
         "title": "Rerank / Reranker Model",
@@ -1488,6 +1502,7 @@
       "previousChapterEnding": "## Previous Chapter Ending",
       "characterStates": "## Current Character States",
       "characterAuras": "## 角色灵魂",
+      "characterBios": "## Character Bios (Hard Constraints)",
       "soulDoc": "## Project Soul",
       "cognitionStates": "## Character Cognition States",
       "foreshadowingStates": "## Current Foreshadowing States",
@@ -1509,7 +1524,8 @@
         "title": "## Must Avoid In This Chapter",
         "canonRules": "- Do not violate established canon: {{value}}",
         "timeline": "- Do not break the current timeline: {{value}}",
-        "characterStates": "- Do not miswrite the current character states: {{value}}"
+        "characterStates": "- Do not miswrite the current character states: {{value}}",
+        "characterBios": "- Do not violate the hard attributes locked in character bios: {{value}}"
       },
       "nextChapterAdvice": {
         "title": "## Next Chapter Progress Advice",

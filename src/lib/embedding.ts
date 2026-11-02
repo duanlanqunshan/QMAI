@@ -83,6 +83,25 @@ export async function fetchEmbedding(
   maxRetries = 3,
   inputType: "query" | "passage" = "passage",
 ): Promise<number[] | null> {
+  // 本地 ONNX 模式：webview 内 transformers.js 离线推理，不走 HTTP。
+  // 失败时与 API 路径同款语义：写 lastEmbeddingError 并返回 null（上层回退 BM25）。
+  if (cfg.provider === "local-onnx") {
+    try {
+      const { embedLocalText } = await import("./embedding/local-onnx")
+      const vector = await embedLocalText(text, cfg, inputType)
+      if (!Array.isArray(vector) || vector.length === 0) {
+        throw new Error("本地模型返回了空向量。")
+      }
+      lastEmbeddingError = null
+      return vector
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      lastEmbeddingError = `[本地模型] ${message}`
+      console.error("[embedding] local onnx failed:", err)
+      return null
+    }
+  }
+
   if (!cfg.endpoint) return null
 
   const isGoogleNative = isGoogleEmbeddingConfig(cfg)

@@ -27,7 +27,7 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { createDirectory, fileExists, listDirectory, preprocessFile, readFile, writeFile } from "@/commands/fs"
 import { countChapterBodyWords } from "@/lib/chapter-word-count"
 import { buildChapterTotalWordCountLabel } from "@/lib/chapter-display"
-import { getFileName, getFileStem, normalizePath } from "@/lib/path-utils"
+import { getFileName, getFileStem, getRelativePath, normalizePath } from "@/lib/path-utils"
 import {
   loadDismantlingLibrary,
   normalizeDismantlingLibrary,
@@ -64,6 +64,14 @@ import { openExternalUrl } from "@/lib/open-external-url"
 const USAGE_GUIDE_URL = "https://tcnk9ik08e1c.feishu.cn/wiki/FWiSwYQKoifpwBk6mSRcSlB8nrh?from=from_copylink"
 
 const DISMANTLING_NO_PREPROCESSING_NEEDED = "no preprocessing needed"
+
+function getOutlineTargetFolders(projectPath: string, targetFolder: string | null): string[] | undefined {
+  if (!targetFolder) return undefined
+  const outlinesRoot = `${normalizePath(projectPath)}/wiki/outlines`
+  const relativePath = getRelativePath(normalizePath(targetFolder), outlinesRoot)
+  if (!relativePath || relativePath === normalizePath(targetFolder) || relativePath.startsWith("../")) return undefined
+  return relativePath.split("/").filter(Boolean)
+}
 
 function normalizeDismantlingProjectTitle(title: string): string {
   return title
@@ -485,6 +493,7 @@ export function SidebarPanel() {
   const [memoryError, setMemoryError] = useState<string | null>(null)
   const [sidebarTotalWordCount, setSidebarTotalWordCount] = useState<number | null>(null)
   const [outlineImporting, setOutlineImporting] = useState(false)
+  const [outlineTargetFolder, setOutlineTargetFolder] = useState<string | null>(null)
   const [outlineImportMenuOpen, setOutlineImportMenuOpen] = useState(false)
   const outlineImportMenuRef = useRef<HTMLDivElement | null>(null)
   const [chapterImporting, setChapterImporting] = useState(false)
@@ -495,6 +504,10 @@ export function SidebarPanel() {
   const activeImportTaskIdRef = useRef<string | null>(null)
   const outlineImportCancelledRef = useRef(false)
   const memoryDecisionResolveRef = useRef<((decision: ImportMemoryDecision) => void) | null>(null)
+
+  useEffect(() => {
+    setOutlineTargetFolder(null)
+  }, [project?.path])
 
   const loadMemoryCenter = useCallback(async (projectPath: string) => {
     const { loadMemoryCenterData } = await import("@/lib/novel/memory-center")
@@ -862,7 +875,8 @@ export function SidebarPanel() {
     setOutlineImporting(true)
     try {
       const projectPath = normalizePath(project.path)
-      const importedPaths = await importOutlineFiles(projectPath, sourcePaths)
+      const targetFolders = getOutlineTargetFolders(projectPath, outlineTargetFolder)
+      const importedPaths = await importOutlineFiles(projectPath, sourcePaths, targetFolders)
       if (importedPaths.length === 0) {
         window.alert(t("novel.outlineImport.emptyResult", { defaultValue: "没有找到可导入的大纲文档。" }))
         return
@@ -911,7 +925,8 @@ export function SidebarPanel() {
     setOutlineImporting(true)
     try {
       const projectPath = normalizePath(project.path)
-      const importedPaths = await importOutlineCandidates(projectPath, candidates)
+      const targetFolders = getOutlineTargetFolders(projectPath, outlineTargetFolder)
+      const importedPaths = await importOutlineCandidates(projectPath, candidates, targetFolders)
       if (importedPaths.length === 0) {
         window.alert(t("novel.outlineImport.emptyResult", { defaultValue: "没有找到可导入的大纲文档。" }))
         return
@@ -1007,16 +1022,22 @@ export function SidebarPanel() {
       } else {
         const baseDir = pendingCreate.parentDir
           ?? `${projectPath}/wiki/${pendingCreate.kind === "volume" ? "chapters" : "outlines"}`
-        await createDirectory(baseDir).catch(() => {})
+        await createDirectory(baseDir)
         const folderPath = `${baseDir}/${makeSafeFileSlug(title)}`
+        if (await fileExists(folderPath)) {
+          window.alert("同级目录下已存在同名文件夹。")
+          return
+        }
         await createDirectory(folderPath)
         await refreshTree(projectPath)
+        if (pendingCreate.kind === "folder") setOutlineTargetFolder(folderPath)
       }
 
       setPendingCreate(null)
       setInputTitle("")
     } catch (error) {
       console.error("[SidebarPanel] create failed:", error)
+      window.alert(`创建失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setCreating(false)
     }
@@ -1333,6 +1354,7 @@ export function SidebarPanel() {
           pendingPages={pendingPages.filter((page) => page.type === (isChapter ? "chapter" : "outline"))}
           onRemovePendingPage={handleRemovePendingPage}
           onRequestCreate={beginCreate}
+          onTargetFolderChange={isChapter ? undefined : setOutlineTargetFolder}
         />
       </div>
       <div className="border-t px-3 py-2">

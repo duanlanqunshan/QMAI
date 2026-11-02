@@ -643,6 +643,7 @@ function normalizeNovelConfig(
     summaryLlm: normalizeNovelTaskLlm(config.summaryLlm),
     extractLlm: normalizeNovelTaskLlm(config.extractLlm),
     materialImportLlm: normalizeNovelTaskLlm(config.materialImportLlm),
+    deepChapterEnabled: config.deepChapterEnabled ?? DEFAULT_NOVEL_CONFIG.deepChapterEnabled,
   }
 }
 

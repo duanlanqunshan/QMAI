@@ -398,6 +398,7 @@ export function ReviewView({
         secondaryEvidence: targetOriginalText ? undefined : item.secondaryEvidence,
         chapterContent,
         directAnchors,
+        customWritingSkill: (await import("@/lib/novel/de-ai-adapter").then((module) => module.loadCustomDeAiSkill(useWikiStore.getState().project?.path))) || undefined,
       }),
       {
         onToken: (token) => {
@@ -1101,22 +1102,32 @@ export function ReviewView({
                 </div>
               )}
             </div>
-            {/* 常规审稿阶段进度 */}
-            {!dimensionKey && reviewRun?.currentStageIndex !== undefined && reviewRun.currentStageIndex >= 0 && (
-              <div className="flex items-center gap-2">
-                <div className="flex-1">
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-muted-foreground">
-                      第 {reviewRun.currentStageIndex + 1}/4 阶段：{reviewRun.currentStageTitle || ""}
-                    </span>
+            {/* 常规审稿：已加载的写作参考资料 emoji 中文清单（事项 B 透明化） */}
+            {!dimensionKey && reviewRun?.loadedContext && (
+              <div className="rounded-md border bg-muted/30 p-2 text-xs leading-relaxed">
+                <div className="font-medium mb-1">【已加载的写作参考资料】</div>
+                {reviewRun.loadedContext.chapter && (
+                  <div>📄 目标章节：{reviewRun.loadedContext.chapter}</div>
+                )}
+                {reviewRun.loadedContext.outlineGoal && (
+                  <div>🎯 章纲要求：{reviewRun.loadedContext.outlineGoal}</div>
+                )}
+                {reviewRun.loadedContext.characters && reviewRun.loadedContext.characters.length > 0 && (
+                  <div>👤 相关人物：{reviewRun.loadedContext.characters.join("、")}</div>
+                )}
+                {reviewRun.loadedContext.memories && reviewRun.loadedContext.memories.length > 0 && (
+                  <div>🧠 核心记忆/伏笔：{reviewRun.loadedContext.memories.join("；")}</div>
+                )}
+                {reviewRun.loadedContext.wikiSources && reviewRun.loadedContext.wikiSources.length > 0 && (
+                  <div>
+                    📚 参考维基源：
+                    <ul className="ml-5 list-disc">
+                      {reviewRun.loadedContext.wikiSources.map((src, i) => (
+                        <li key={i}>{src}</li>
+                      ))}
+                    </ul>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                    <div
-                      className="h-full bg-primary transition-all duration-500"
-                      style={{ width: `${((reviewRun.currentStageIndex + 1) / 4) * 100}%` }}
-                    />
-                  </div>
-                </div>
+                )}
               </div>
             )}
             {/* 六维审查进度提示 */}

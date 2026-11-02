@@ -151,6 +151,40 @@ class WebFileSystem {
     this.saveToLocalStorage()
   }
 
+  async renamePath(source: string, destination: string): Promise<void> {
+    const normalizedSource = normalizeFsPath(source)
+    const normalizedDestination = normalizeFsPath(destination)
+    if (this.files.has(normalizedDestination) || this.dirs.has(normalizedDestination)) {
+      throw new Error(`Destination already exists: ${destination}`)
+    }
+
+    const fileContent = this.files.get(normalizedSource)
+    if (fileContent !== undefined) {
+      this.ensureParentDirs(normalizedDestination)
+      this.files.set(normalizedDestination, fileContent)
+      this.files.delete(normalizedSource)
+      this.saveToLocalStorage()
+      return
+    }
+
+    if (!this.dirs.has(normalizedSource)) {
+      throw new Error(`Source path not found: ${source}`)
+    }
+
+    const movedFiles = [...this.files.entries()].filter(([path]) => path.startsWith(`${normalizedSource}/`))
+    const movedDirs = [...this.dirs].filter((path) => path === normalizedSource || path.startsWith(`${normalizedSource}/`))
+    for (const [path] of movedFiles) this.files.delete(path)
+    for (const path of movedDirs) this.dirs.delete(path)
+    this.ensureParentDirs(normalizedDestination)
+    for (const path of movedDirs) {
+      this.dirs.add(`${normalizedDestination}${path.slice(normalizedSource.length)}`)
+    }
+    for (const [path, content] of movedFiles) {
+      this.files.set(`${normalizedDestination}${path.slice(normalizedSource.length)}`, content)
+    }
+    this.saveToLocalStorage()
+  }
+
   async fileExists(path: string): Promise<boolean> {
     const np = normalizeFsPath(path)
     return this.files.has(np) || this.dirs.has(np)

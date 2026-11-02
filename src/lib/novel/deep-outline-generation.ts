@@ -7,11 +7,17 @@ export interface DeepOutlineGenerationInput {
   userRequest: string
   context: string
   historyMessages?: ChatMessage[]
+  systemPrompt?: string
+  contextReport?: string
+  contextBudgetChars?: number
 }
 
 export interface DeepOutlineGenerationCallbacks {
   onThinking?: (content: string) => void
   onFinalContent?: (content: string) => void
+  onPromptReport?: (promptChars: number) => void
+  onStagePromptReport?: (stage: "taskBrief" | "draft" | "selfCheck", promptChars: number) => void
+  onStagePromptBudgetReport?: (stage: "taskBrief" | "draft" | "selfCheck", promptChars: number, budgetChars: number | undefined) => void
 }
 
 export interface DeepOutlineGenerationResult {
@@ -45,29 +51,43 @@ export async function runDeepOutlineGeneration(
   const safeUserRequest = ensureString(input.userRequest)
   const history = formatRecentHistory(input.historyMessages ?? [])
 
+  const taskBriefMessages = fitOutlineStageMessages(
+    input.systemPrompt,
+    buildOutlineTaskBriefPrompt(safeContext, history, safeUserRequest),
+    input.contextBudgetChars,
+  )
+  callbacks.onStagePromptReport?.("taskBrief", countMessageChars(taskBriefMessages))
+  callbacks.onStagePromptBudgetReport?.("taskBrief", countMessageChars(taskBriefMessages), input.contextBudgetChars)
+
   callbacks.onThinking?.(formatStageThinking(
     "阶段1：大纲上下文分析",
     [
       `用户要求：${safeUserRequest || "未提供用户要求"}`,
+      input.contextReport?.trim() ? `资料加载状态：\n${input.contextReport}` : "",
       safeContext.trim()
         ? `已读取大纲/章节上下文，约 ${safeContext.length} 字。`
         : "未读取到现有大纲或章节上下文，将仅基于本次要求生成。",
       history ? "已纳入本轮大纲对话历史。" : "暂无可用的大纲对话历史。",
     ].join("\n"),
   ))
-
   const taskBrief = await collectModelText(
     input.llmConfig,
-    [{ role: "user", content: buildOutlineTaskBriefPrompt(safeContext, history, safeUserRequest) }],
+    taskBriefMessages,
     deps,
     signal,
     (partial) => callbacks.onThinking?.(formatStageThinking("阶段2：大纲任务书", partial)),
   )
   callbacks.onThinking?.(formatStageThinking("阶段2：大纲任务书", taskBrief))
 
+  const draftPrompt = buildOutlineDraftPrompt(safeContext, history, taskBrief, safeUserRequest)
+  const draftMessages = fitOutlineStageMessages(input.systemPrompt, draftPrompt, input.contextBudgetChars)
+  const draftPromptChars = countMessageChars(draftMessages)
+  callbacks.onPromptReport?.(draftPromptChars)
+  callbacks.onStagePromptReport?.("draft", draftPromptChars)
+  callbacks.onStagePromptBudgetReport?.("draft", draftPromptChars, input.contextBudgetChars)
   const draftContent = await collectModelText(
     input.llmConfig,
-    [{ role: "user", content: buildOutlineDraftPrompt(safeContext, history, taskBrief, safeUserRequest) }],
+    draftMessages,
     deps,
     signal,
     (partial) => callbacks.onThinking?.(formatStageThinking("阶段3：大纲草稿", partial)),
@@ -78,9 +98,13 @@ export async function runDeepOutlineGeneration(
     `大纲草稿生成完成，约 ${draftContent.length} 字。`,
   ].join("\n")))
 
+  const selfCheckPrompt = buildOutlineSelfCheckPrompt(safeContext, history, taskBrief, draftContent, safeUserRequest)
+  const selfCheckMessages = fitOutlineStageMessages(input.systemPrompt, selfCheckPrompt, input.contextBudgetChars)
+  callbacks.onStagePromptReport?.("selfCheck", countMessageChars(selfCheckMessages))
+  callbacks.onStagePromptBudgetReport?.("selfCheck", countMessageChars(selfCheckMessages), input.contextBudgetChars)
   const selfCheck = await collectModelText(
     input.llmConfig,
-    [{ role: "user", content: buildOutlineSelfCheckPrompt(safeContext, history, taskBrief, draftContent, safeUserRequest) }],
+    selfCheckMessages,
     deps,
     signal,
     (partial) => callbacks.onThinking?.(formatStageThinking("阶段4：大纲自检", partial)),
@@ -95,6 +119,75 @@ export async function runDeepOutlineGeneration(
     draftContent,
     selfCheck,
   }
+}
+
+function buildOutlineStageMessages(systemPrompt: string | undefined, userPrompt: string): ChatMessage[] {
+  return [
+    ...(systemPrompt ? [{ role: "system" as const, content: systemPrompt }] : []),
+    { role: "user", content: userPrompt },
+  ]
+}
+
+function countMessageChars(messages: ChatMessage[]): number {
+  return messages.reduce((sum, message) => sum + (typeof message.content === "string" ? message.content.length : 0), 0)
+}
+
+function fitOutlineStageMessages(
+  systemPrompt: string | undefined,
+  userPrompt: string,
+  maxChars: number | undefined,
+): ChatMessage[] {
+  const messages = buildOutlineStageMessages(systemPrompt, userPrompt)
+  if (!maxChars || maxChars <= 0) return messages
+  const systemMessage = messages.find((message) => message.role === "system")
+  if (systemMessage && systemMessage.content.length >= maxChars) {
+    const userMessage = messages.find((message) => message.role === "user")
+    const originalPrompt = typeof userMessage?.content === "string" ? userMessage.content : ""
+    const requestMarker = "用户要求："
+    const requestStart = originalPrompt.indexOf(requestMarker)
+    const requestEnd = requestStart >= 0 ? originalPrompt.indexOf("\n", requestStart) : -1
+    const userRequest = requestStart >= 0
+      ? originalPrompt.slice(requestStart + requestMarker.length, requestEnd >= 0 ? requestEnd : undefined).trim()
+      : ""
+    const notice = "【系统提示占满预算】"
+    const noticeChars = maxChars >= notice.length ? notice.length : 0
+    const label = userRequest ? `${requestMarker}${userRequest}` : ""
+    const labelChars = Math.min(label.length, Math.max(0, maxChars - noticeChars))
+    const preservedLabel = label.slice(0, labelChars)
+    const otherContent = originalPrompt.replace(/用户要求：[\s\S]*?(?=\n|$)/, "").trim()
+    const otherChars = Math.min(otherContent.length, Math.max(0, maxChars - noticeChars - labelChars))
+    if (userMessage) userMessage.content = `${noticeChars ? notice : ""}${preservedLabel}${otherContent.slice(0, otherChars)}`
+    systemMessage.content = ""
+    return messages
+  }
+  const fixedChars = systemMessage?.content.length ?? 0
+  const availableUserChars = Math.max(0, maxChars - fixedChars)
+  const userMessage = messages.find((message) => message.role === "user")
+  if (userMessage && userMessage.content.length > availableUserChars) {
+    const marker = "【本阶段 prompt 受模型上下文预算约束，前置要求和历史已裁剪。】\n"
+    const prompt = typeof userMessage.content === "string" ? userMessage.content : ""
+    const userRequestStart = prompt.indexOf("用户要求：")
+    const userRequestEnd = userRequestStart >= 0 ? prompt.indexOf("\n", userRequestStart) : -1
+    const userRequest = userRequestStart >= 0
+      ? prompt.slice(userRequestStart + "用户要求：".length, userRequestEnd >= 0 ? userRequestEnd : undefined).trim()
+      : ""
+    const requestLabel = "用户要求："
+    const contextStart = prompt.includes("已有大纲与章节上下文：")
+      ? prompt.indexOf("已有大纲与章节上下文：")
+      : prompt.includes("已有上下文：")
+        ? prompt.indexOf("已有上下文：")
+        : -1
+    const contextTail = contextStart >= 0 ? prompt.slice(contextStart) : ""
+    const separator = userRequest && contextTail ? "\n" : ""
+    const markerChars = availableUserChars >= marker.length ? marker.length : 0
+    const requestChars = Math.min(userRequest.length, Math.max(0, availableUserChars - markerChars - requestLabel.length))
+    const contentChars = Math.max(0, availableUserChars - markerChars - requestLabel.length - requestChars - separator.length)
+    const preservedContext = contextTail.length > contentChars ? contextTail.slice(0, contentChars) : contextTail
+    const preservedRequest = userRequest.slice(0, requestChars)
+    const body = [preservedRequest ? `${requestLabel}${preservedRequest}` : "", preservedContext].filter(Boolean).join(separator)
+    userMessage.content = markerChars ? `${marker}${body}`.slice(0, availableUserChars) : body.slice(0, availableUserChars)
+  }
+  return messages
 }
 
 async function collectModelText(

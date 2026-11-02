@@ -109,6 +109,8 @@ function initialDraft(
     reasoning: llm.reasoning,
     localCliIsolation: llm.localCliIsolation === true,
     embeddingEnabled: embed.enabled,
+    embeddingProvider: embed.provider ?? "api",
+    embeddingLocalModelDir: embed.localModelDir ?? "",
     embeddingEndpoint: embed.endpoint,
     embeddingApiKey: embed.apiKey,
     embeddingModel: embed.model,
@@ -321,6 +323,8 @@ export function SettingsView() {
     }
     const newEmbed = {
       enabled: draft.embeddingEnabled,
+      provider: draft.embeddingProvider,
+      localModelDir: draft.embeddingLocalModelDir.trim(),
       endpoint: draft.embeddingEndpoint,
       apiKey: draft.embeddingApiKey,
       model: draft.embeddingModel,

@@ -14,6 +14,7 @@ import { formatChapterWriting } from "@/lib/chapter-formatting"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { buildChapterEditorHeader } from "@/lib/chapter-editor-header"
 import { isChapterPage, isFinalChapter, parseChapterMeta, updateChapterStatus, ensureChapterFrontmatter } from "@/lib/novel/chapter-meta"
+import { isChapterFlushBlockedByFinalSave, shouldWriteFlushedChapterContent } from "@/lib/novel/chapter-flush-guard"
 import { CognitionPanel } from "@/components/novel/cognition-panel"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getNextChatExpanded } from "./chat-layout"
@@ -171,6 +172,10 @@ export function PreviewPanel() {
   const outlineTasks = useOutlineGenerationStore((s) => s.tasks)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [isSavingFinal, setIsSavingFinal] = useState(false)
+  // "保存为正式章节"发起时的源路径（迁移前）。路径迁移会改写 finalChapterSave.filePath
+  // （新路径），切换章节触发的 flush 若只比对 filePath，旧路径必然失配（历史竞态：
+  // 曾因此把刚被迁移删除的旧路径以空壳复活）。用这个 ref 让旧路径全程受卫兵保护。
+  const finalSaveSourcePathRef = useRef<string | null>(null)
   const [saveStatus, setSaveStatus] = useState<string>("")
   const [showSnapshot, setShowSnapshot] = useState(false)
   const [showOutlineSnapshot, setShowOutlineSnapshot] = useState(false)
@@ -220,7 +225,11 @@ export function PreviewPanel() {
 
     await writeFile(targetPath, normalized)
     if (targetPath !== path) {
-      await deleteFile(path)
+      try {
+        await deleteFile(path)
+      } catch {
+        // 旧路径可能已被并发保存流程删除（ENOENT），忽略
+      }
       if (project) {
         try {
           const tree = await listDirectory(normalizePath(project.path))
@@ -247,7 +256,15 @@ export function PreviewPanel() {
 
   const flushChapterBeforeLeave = useCallback(async (path: string | null, _markdown: string) => {
     if (!path || !isChapterPath(path)) return
-    if (finalChapterSave?.saving && finalChapterSave.filePath === path) return
+    // 保存为正式章节进行中：源路径（迁移前）与当前路径（迁移后）都归保存流程管理。
+    // 只比对 finalChapterSave.filePath 不够——路径迁移后它已指向新路径，旧路径失配，
+    // 曾因此让切章 flush 与迁移并发，把已删除的旧路径以空壳复活（同名空章节 bug）。
+    if (isChapterFlushBlockedByFinalSave({
+      path,
+      finalSaveActive: Boolean(finalChapterSave?.saving),
+      finalSaveFilePath: finalChapterSave?.filePath ?? null,
+      finalSaveSourcePath: finalSaveSourcePathRef.current,
+    })) return
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
@@ -257,7 +274,13 @@ export function PreviewPanel() {
       chapterFlushRef.current()
     }
     const flushedMarkdown = fileContentRef.current
-    if (flushedMarkdown === lastLoadedRef.current) return
+    // 与磁盘快照一致 / 空内容 / 加载错误占位：一律不写盘。
+    // 切文件的竞态窗口里 fileContentRef 可能被清空，写出会复活已删除的旧文件
+    // 或把空正文写进目标章节（历史 bug："保存为正式章节"后多出同名空章节）。
+    if (!shouldWriteFlushedChapterContent({
+      flushedMarkdown,
+      lastLoadedContent: lastLoadedRef.current,
+    })) return
     try {
       await syncChapterToCanonicalPath(path, flushedMarkdown)
       setChapterDirty(false)
@@ -392,7 +415,26 @@ export function PreviewPanel() {
     if (!selectedFile || getFileCategory(selectedFile) !== "markdown") return null
     const parsed = parseFrontmatter(fileContent)
     const fm = parsed.frontmatter as Record<string, unknown> | null
-    if (!fm || !isChapterPage(fm)) return null
+    if (!fm || !isChapterPage(fm)) {
+      if (selectedFile && isChapterPath(selectedFile)) {
+        console.log("[chapterFrontmatter:diagnose]", {
+          reason: !fm ? "no_frontmatter" : "not_chapter_page",
+          selectedFile,
+          fileContentLen: fileContent.length,
+          fileContentHead: fileContent.slice(0, 120),
+          fmType: fm?.type,
+          fmChapterNumber: fm?.chapter_number,
+        })
+      }
+      return null
+    }
+    console.log("[chapterFrontmatter:diagnose]", {
+      reason: "ok",
+      selectedFile,
+      fmType: fm.type,
+      fmChapterNumber: fm.chapter_number,
+      fmChapterStatus: fm.chapter_status,
+    })
     return fm
   }, [fileContent, selectedFile])
 
@@ -401,8 +443,13 @@ export function PreviewPanel() {
     return buildChapterEditorHeader(fileContent)
   }, [fileContent, selectedFile])
 
-  const canSaveAsFinal = Boolean(novelMode && project && selectedFile && (chapterFrontmatter || (isChapterPath(selectedFile) && chapterHeader)))
+  // 章节内容必须已从磁盘加载完成（loadedFilePath 与当前选中文件一致）才允许保存。
+  // 切换文件时 store 会先清空 fileContent 再异步读盘（空窗期），此时保存会把
+  // 空内容写进章节文件（历史 bug：连点「保存为正式章节」后正文被清空）。
+  const chapterContentLoaded = Boolean(selectedFile && loadedFilePath === selectedFile)
+  const canSaveAsFinal = Boolean(novelMode && project && selectedFile && chapterContentLoaded && (chapterFrontmatter || (isChapterPath(selectedFile) && chapterHeader)))
   const alreadyFinal = chapterFrontmatter ? isFinalChapter(chapterFrontmatter) : false
+  console.log("[alreadyFinal:diagnose]", { alreadyFinal, hasFm: Boolean(chapterFrontmatter), status: chapterFrontmatter?.chapter_status, selectedFile })
   const canFormatWriting = Boolean(selectedFile && getFileCategory(selectedFile) === "markdown" && isChapterPath(selectedFile))
   const canIngestOutline = Boolean(novelMode && project && selectedFile && getFileCategory(selectedFile) === "markdown" && isOutlinePath(selectedFile))
   const currentOutlineTask = useMemo(() => {
@@ -452,20 +499,21 @@ export function PreviewPanel() {
   const isFinalChapterSaving = currentFinalChapterSave?.saving ?? isSavingFinal
   const isOutlineIngesting = currentOutlineTask?.status === "ingesting"
 
-  const phaseLabelMap: Record<FinalChapterSavePhase, string> = {
-    saving: t("novel.chapter.savingAsFinal"),
-    reviewing: t("novel.chapter.reviewInProgress"),
-    saved: t("novel.chapter.savedAsFinal"),
-    reingesting: t("novel.chapter.savingAsFinal"),
-    ingested: t("novel.chapter.ingestSuccess"),
-    blocked_by_review: t("novel.chapter.reviewBlockedWithErrors"),
-    ingest_failed: t("novel.chapter.ingestFailedRetry"),
-    ingest_no_llm: t("novel.chapter.ingestNoLlmKey"),
-    ingest_no_chapter_number: "章节已保存为正式章节，但快照生成失败：章节编号无效。请在章节2栏中重命名章节以修正编号。",
-    ingest_not_final: "章节已保存为正式章节，但快照生成失败：章节状态异常，请检查章节是否正确标记为终稿。",
-    ingest_extract_failed: "章节已保存为正式章节，但快照生成失败：LLM 生成超时或返回格式错误，请重试。",
-    review_warnings: t("novel.chapter.reviewWarningsButProceeding"),
-    review_failed_proceed: t("novel.chapter.reviewFailedProceeding"),
+  // 章节保存阶段对应的 i18n key（避免二次翻译：不再把已翻译的字符串再喂回 t()）
+  const phaseLabelKeyMap: Record<FinalChapterSavePhase, string | null> = {
+    saving: "novel.chapter.savingAsFinal",
+    reviewing: "novel.chapter.reviewInProgress",
+    saved: "novel.chapter.savedAsFinal",
+    reingesting: "novel.chapter.savingAsFinal",
+    ingested: "novel.chapter.ingestSuccess",
+    blocked_by_review: "novel.chapter.reviewBlockedWithErrors",
+    ingest_failed: "novel.chapter.ingestFailedRetry",
+    ingest_no_llm: "novel.chapter.ingestNoLlmKey",
+    ingest_no_chapter_number: null, // 硬编码中文
+    ingest_not_final: null,
+    ingest_extract_failed: null,
+    review_warnings: "novel.chapter.reviewWarningsButProceeding",
+    review_failed_proceed: "novel.chapter.reviewFailedProceeding",
   }
 
   const visibleSaveStatus = (() => {
@@ -478,12 +526,19 @@ export function PreviewPanel() {
     if (phase === "review_failed_proceed" && params?.message) {
       return `${t("novel.chapter.reviewFailedProceeding")}（原因：${params.message}）`
     }
-    const label = phaseLabelMap[phase]
+    const key = phaseLabelKeyMap[phase]
+    if (key === null) {
+      // 硬编码中文兜底（无对应 i18n key）
+      if (phase === "ingest_no_chapter_number") return "章节已保存为正式章节，但快照生成失败：章节编号无效。请在章节2栏中重命名章节以修正编号。"
+      if (phase === "ingest_not_final") return "章节已保存为正式章节，但快照生成失败：章节状态异常，请检查章节是否正确标记为终稿。"
+      if (phase === "ingest_extract_failed") return "章节已保存为正式章节，但快照生成失败：LLM 生成超时或返回格式错误，请重试。"
+      return saveStatus
+    }
     if (params) {
-      const result = t(label, params as never)
+      const result = t(key, params as never)
       return typeof result === "string" ? result : saveStatus
     }
-    return label
+    return t(key)
   })()
   const chapterDisplayTitle = chapterHeader
     ? chapterHeader.heading || (selectedFile ? getChapterTitleFromPath(selectedFile) : "")
@@ -607,10 +662,48 @@ export function PreviewPanel() {
   const handleSaveAsFinal = useCallback(async () => {
     if (!project || !selectedFile || !isChapterPath(selectedFile)) return
     if (!chapterFrontmatter && !chapterHeader) return
+    // 防重入：保存/提取流程进行中忽略重复点击（JSX disabled 在状态提交间隙有漏洞）
+    if (isSavingFinal || currentFinalChapterSave?.saving) return
+    // 内容未就绪（切换文件空窗期）绝不落盘，否则会把空内容写进章节文件
+    if (loadedFilePath !== selectedFile) {
+      setSaveStatus("章节内容尚未加载完成，请稍候再保存。")
+      return
+    }
+    // 手动保存模式：章节正文存在本地 textarea，只有点"保存"/Ctrl+S 才落盘。
+    // 用户改完直接点"保存为正式章节"而没先点"保存"时，store 的 fileContent 仍是旧值。
+    // 先 flush 本地编辑（拿到最新正文），并取消挂起的防抖落盘，避免 1s 后旧内容覆盖刚存的正式章。
+    if (isChapterPath(selectedFile)) {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      chapterFlushRef.current?.()
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+    }
+    let workingFileContent = fileContentRef.current
+    // 空内容 / 加载错误占位：从磁盘兜底读取真实内容；仍为空则拒绝保存，
+    // 绝不把空正文写进章节文件（历史 bug：连点后正文被清空）。
+    if (!workingFileContent.trim() || /^Error loading file:/.test(workingFileContent)) {
+      try {
+        const diskContent = await readFile(selectedFile)
+        if (diskContent.trim()) {
+          workingFileContent = diskContent
+          fileContentRef.current = diskContent
+          lastLoadedRef.current = diskContent
+        }
+      } catch { /* 磁盘也读不到时按空处理，走下方拒绝分支 */ }
+    }
+    if (!workingFileContent.trim()) {
+      setSaveStatus("章节内容为空，已取消「保存为正式章节」以保护原文件。")
+      return
+    }
     const effectiveChapterNumber =
       (chapterFrontmatter?.chapterNumber as number | undefined)
       ?? chapterNumber
-      ?? extractChapterNumberFromMarkdown(fileContent)
+      ?? extractChapterNumberFromMarkdown(workingFileContent)
       ?? null
 
     let savePath = selectedFile
@@ -619,6 +712,7 @@ export function PreviewPanel() {
       setFinalChapterSave({ projectPath, filePath: savePath, saving, phase: phase ?? null, params })
     }
 
+    finalSaveSourcePathRef.current = selectedFile
     setIsSavingFinal(true)
     updatePhase(true, "saving")
 
@@ -629,7 +723,7 @@ export function PreviewPanel() {
       try {
         const chapterNumber = effectiveChapterNumber ?? undefined
         const { reviewChapter } = await import("@/lib/novel/review-adapter")
-        const reviewResults = await reviewChapter(project.path, fileContent, chapterNumber, {}, AbortSignal.timeout(300000))
+        const reviewResults = await reviewChapter(project.path, workingFileContent, chapterNumber, {}, AbortSignal.timeout(300000))
         // defensive：reviewChapter 应当总返回数组，但保险起见兜底空数组
         const results = Array.isArray(reviewResults) ? reviewResults : []
         if (results.length > 0) {
@@ -646,7 +740,11 @@ export function PreviewPanel() {
         const warnings = results.filter(r => r && r.severity === "warning")
 
         if (errors.length > 0) {
-          updatePhase(false, "blocked_by_review", { count: errors.length, warnings: warnings.length })
+          // 把 error 条目的 message + suggestion 拼成 details，供 i18n interpolation 填充 {{details}}
+          const details = errors
+            .map((e, i) => `${i + 1}. ${e.message}${e.suggestion ? `\n   建议：${e.suggestion}` : ""}`)
+            .join("\n")
+          updatePhase(false, "blocked_by_review", { count: errors.length, warnings: warnings.length, details })
           setIsSavingFinal(false)
           return
         }
@@ -667,9 +765,23 @@ export function PreviewPanel() {
         saveTimerRef.current = null
       }
 
+      // 写盘前把当前内容备份到 .qmai/chapter-backups/（与 AI 保存章节同一机制），
+      // 防止误覆盖后无法恢复。备份失败不阻塞保存。
+      try {
+        const { backupChapterFile } = await import("@/lib/novel/chapter-backup")
+        await backupChapterFile({
+          projectPath: project.path,
+          chapterPath: selectedFile,
+          chapterNumber: effectiveChapterNumber,
+          content: workingFileContent,
+        })
+      } catch (backupErr) {
+        console.warn("[preview-panel] 保存前备份失败（继续保存）:", backupErr)
+      }
+
       // 草稿章节可能不含 type:chapter / chapter_number，先补齐再改状态，
       // 否则下游 ingestChapter 会因 isChapterPage=false 摄取失败。
-      const frontmatterReady = ensureChapterFrontmatter(fileContent, {
+      const frontmatterReady = ensureChapterFrontmatter(workingFileContent, {
         fallbackChapterNumber: effectiveChapterNumber,
         filePath: selectedFile,
       })
@@ -696,6 +808,13 @@ export function PreviewPanel() {
           const result = await ingestChapter(project.path, targetPath)
           if (result.snapshot) {
             updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
+            console.log("[handleSaveAsFinal:diagnose] ingested", {
+              syncMarkdownLen: syncResult.markdown.length,
+              syncMarkdownHasFinalStatus: /chapter_status:\s*["']?final/.test(syncResult.markdown),
+              syncTargetPath: syncResult.targetPath,
+              selectedFileAfter: useWikiStore.getState().selectedFile,
+              fileContentMatchesSync: useWikiStore.getState().fileContent === syncResult.markdown,
+            })
           } else if (result.failReason === "invalid_chapter_number") {
             updatePhase(false, "ingest_no_chapter_number")
           } else if (result.failReason === "not_final") {
@@ -713,17 +832,32 @@ export function PreviewPanel() {
       } else {
         updatePhase(false, "saved")
       }
+      console.log("[handleSaveAsFinal:diagnose] finish", {
+        phase: useWikiStore.getState().finalChapterSave?.phase,
+        syncMarkdownLen: syncResult.markdown.length,
+        syncMarkdownHasFinalStatus: /chapter_status:\s*["']?final/.test(syncResult.markdown),
+        syncTargetPath: syncResult.targetPath,
+        selectedFileAfter: useWikiStore.getState().selectedFile,
+        fileContentMatchesSync: useWikiStore.getState().fileContent === syncResult.markdown,
+      })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      updatePhase(false, "ingest_failed", { message: `快照提取异常: ${message.slice(0, 100)}` })
+      updatePhase(false, "ingest_failed", { message: `快照提取异常: ${message.slice(0, 300)}` })
       console.error("[preview-panel] ingest failed:", error)
     } finally {
+      finalSaveSourcePathRef.current = null
       setIsSavingFinal(false)
     }
-  }, [chapterFrontmatter, chapterHeader, chapterNumber, fileContent, project, selectedFile, setFileContent, setFinalChapterSave, t, syncChapterToCanonicalPath])
+  }, [chapterFrontmatter, chapterHeader, chapterNumber, fileContent, project, selectedFile, setFileContent, setFinalChapterSave, t, syncChapterToCanonicalPath, isSavingFinal, currentFinalChapterSave, loadedFilePath])
 
   const handleReingest = useCallback(async () => {
     if (!project || !selectedFile || !chapterFrontmatter) return
+    // 防重入 + 内容未就绪卫兵（与 handleSaveAsFinal 同一套保护）
+    if (isSavingFinal || currentFinalChapterSave?.saving) return
+    if (loadedFilePath !== selectedFile) {
+      setSaveStatus("章节内容尚未加载完成，请稍候再试。")
+      return
+    }
     if (!isFinalChapter(chapterFrontmatter)) {
       setSaveStatus(t("novel.chapter.reingestNotFinal"))
       return
@@ -757,11 +891,11 @@ export function PreviewPanel() {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      updatePhase(false, "ingest_failed", { message: message.slice(0, 100) })
+      updatePhase(false, "ingest_failed", { message: message.slice(0, 300) })
     } finally {
       setIsSavingFinal(false)
     }
-  }, [chapterFrontmatter, project, selectedFile, setFinalChapterSave, t])
+  }, [chapterFrontmatter, project, selectedFile, setFinalChapterSave, t, isSavingFinal, currentFinalChapterSave, loadedFilePath])
 
   const handleFormatWriting = useCallback(async () => {
     if (!selectedFile || !canFormatWriting) return
@@ -861,7 +995,7 @@ export function PreviewPanel() {
       await streamChat(
         llmConfig,
         action === "polish"
-          ? buildPolishSelectionMessages(selection.text, instruction)
+          ? buildPolishSelectionMessages(selection.text, instruction, customDeAiSkill || undefined)
           : buildDeAiRewriteMessages(selection.text, customDeAiSkill || undefined),
         {
           onToken: (token) => {

@@ -99,9 +99,10 @@ export async function startSixDimensionReviewRun({
     }
 
     useWikiStore.getState().finishReviewRun(runId, {
-      running: true,
+      running: false,
       dimensionResults: nextDimensionResults,
       error: undefined,
+      activeDimension: undefined,
     })
     await saveGenerationHistoryEntry(projectPath, {
       kind: "review",
@@ -120,8 +121,9 @@ export async function startSixDimensionReviewRun({
     // 非用户停止时把具体错误信息带上，方便用户排查（如未开启小说模式 / 审稿模型未配置）
     const errorMessage = error instanceof Error ? error.message : String(error)
     useWikiStore.getState().finishReviewRun(runId, {
-      running: true,
+      running: false,
       error: isUserStop ? t("novel.review.stopped") : `${t("novel.review.runFailed")}：${errorMessage}`,
+      activeDimension: undefined,
     })
   } finally {
     // 释放 controller 引用

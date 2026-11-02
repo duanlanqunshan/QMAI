@@ -131,5 +131,9 @@ export function isFetchNetworkError(err: unknown): boolean {
   // Tauri plugin-http / Rust reqwest send-stage failure
   if (/error sending request for url/i.test(err.message)) return true
   if (err.message.includes("network error")) return true
+  // Tauri plugin-http / Rust reqwest body read / decode failure —
+  // 服务器在 SSE 流式传输中途断开 TCP 连接、代理篡改 chunk 编码，
+  // 或者服务器返回的 chunked body 无法被 hyper decoder 解析时抛出。
+  if (/error decoding response body/i.test(err.message)) return true
   return false
 }

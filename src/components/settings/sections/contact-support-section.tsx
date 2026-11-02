@@ -1,8 +1,7 @@
-import { HeartHandshake, MessageCircle, QrCode } from "lucide-react"
+import { HeartHandshake, QrCode } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import wechatContactImage from "@/assets/support/wechat-contact.jpg"
-import wechatPayImage from "@/assets/support/wechat-pay.jpg"
-import alipayPayImage from "@/assets/support/alipay-pay.jpg"
+import wechatPayImage from "@/assets/support/wechat-pay.png"
+import alipayPayImage from "@/assets/support/alipay-pay.png"
 
 const DONATION_CHANNELS = [
   {
@@ -26,29 +25,6 @@ export function ContactSupportSection() {
           {t("settings.sections.contactSupport.description")}
         </p>
       </div>
-
-      <section className="rounded-lg border border-border p-4">
-        <div className="flex items-start gap-3">
-          <div className="rounded-md bg-primary/10 p-2 text-primary">
-            <MessageCircle className="h-4 w-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h3 className="text-sm font-medium">
-              {t("settings.sections.contactSupport.contact.title")}
-            </h3>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              {t("settings.sections.contactSupport.contact.description")}
-            </p>
-            <div className="mt-4 flex justify-center sm:justify-start">
-              <img
-                src={wechatContactImage}
-                alt={t("settings.sections.contactSupport.contact.alt")}
-                className="max-h-[420px] w-full max-w-[320px] rounded-md border border-border bg-background object-contain"
-              />
-            </div>
-          </div>
-        </div>
-      </section>
 
       <section className="rounded-lg border border-border p-4">
         <div className="flex items-start gap-3">

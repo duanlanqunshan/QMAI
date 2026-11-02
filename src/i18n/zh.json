@@ -1,6 +1,6 @@
 {
   "app": {
-    "title": "青幕AI写作",
+    "title": "墨客AI写作",
     "subtitle": "面向长篇小说的 AI 写作桌面端系统"
   },
   "dashboard": {
@@ -102,7 +102,7 @@
   },
   "iconSidebar": {
     "toggleSidebar": "展开或隐藏章节栏",
-    "logoAlt": "青幕AI写作",
+    "logoAlt": "墨客AI写作",
     "modelConnected": "模型连接正常",
     "modelChecking": "正在检测模型连接...",
     "modelDisconnected": "模型连接失败，请检查设置",
@@ -398,11 +398,6 @@
       "contactSupport": {
         "title": "联系与支持",
         "description": "如果需要反馈问题、交流使用方式，或愿意支持软件持续维护，可以通过下面方式联系。",
-        "contact": {
-          "title": "添加微信",
-          "description": "扫码添加作者微信，适合反馈问题、交流使用建议。",
-          "alt": "微信联系方式二维码"
-        },
         "donation": {
           "title": "打赏通道",
           "description": "自愿打赏，用于支持软件维护与后续功能更新。",
@@ -524,7 +519,26 @@
         "legacyPromptBody": "当前项目在旧版按页向量存储里有 {{count}} 条记录。新版按 chunk 索引检索质量更高,但需要一次性重新 embed。点击\"重新索引全部页面\"完成升级。",
         "dropLegacy": "删除旧版索引",
         "dropLegacyDone": "旧版索引已删除。",
-        "testSuccessWithDimensions": "嵌入模型测试成功：{{model}}（{{dimensions}}维）"
+        "testSuccessWithDimensions": "嵌入模型测试成功：{{model}}（{{dimensions}}维）",
+        "providerLabel": "模型来源",
+        "providerApi": "在线 API 服务",
+        "providerLocal": "本地模型（ONNX，离线）",
+        "providerHint": "在线 API 走 HTTP 端点；本地模型直接加载电脑上的 transformers.js 兼容 ONNX 模型目录，完全离线推理，适合隐私场景。",
+        "localDesktopOnly": "本地 ONNX 模型仅桌面版可用。",
+        "localModelDir": "本地模型目录",
+        "localModelDirHint": "支持 HuggingFace hub 缓存目录（models--组织--模型/snapshots/...）、单个 models-- 目录、或直接选择包含 onnx/ 和 tokenizer.json 的模型根目录。",
+        "browseDir": "浏览…",
+        "probing": "正在探测模型目录…",
+        "probeReady": "模型就绪：{{file}}（dtype: {{dtype}}）。",
+        "probeMissing": "模型目录缺少必需文件，暂不能加载。",
+        "probeMissingRequired": "缺少：{{files}}",
+        "probeNoWeights": "未找到 onnx 权重文件（如 model_quantized.onnx）。",
+        "probeInvalid": "目录中未找到可识别的模型结构（需要 tokenizer.json 和 onnx 权重）。",
+        "probeRoot": "模型根目录：{{dir}}",
+        "fixMissing": "从 HuggingFace 补齐缺失文件",
+        "localPerfHint": "提示：优先使用 GPU（WebGPU）加速，环境不支持时自动回退 CPU；首次加载权重可能需要十几秒，大项目索引速度慢于在线 API；与同模型 API 输出同向量空间，切换来源无需重建全部索引。",
+        "deviceWebgpu": "GPU 加速（WebGPU）",
+        "deviceWasm": "CPU"
       },
       "rerank": {
         "title": "重排/Reranker模型",
@@ -1010,7 +1024,7 @@
       "noCustomSoul": "暂无自定义灵魂"
     },
     "app": {
-      "title": "青幕AI写作",
+      "title": "墨客AI写作",
       "subtitle": "面向长篇小说的 AI 写作桌面端系统"
     },
     "chat": {
@@ -1350,6 +1364,7 @@
       "previousChapterEnding": "## 上一章结尾",
       "characterStates": "## 当前人物状态",
       "characterAuras": "## 角色灵魂",
+      "characterBios": "## 人物小传（硬约束）",
       "soulDoc": "## 项目灵魂",
       "cognitionStates": "## 角色认知状态",
       "foreshadowingStates": "## 当前伏笔状态",
@@ -1371,7 +1386,8 @@
         "title": "## 本章避免违背",
         "canonRules": "- 不要违背既有设定：{{value}}",
         "timeline": "- 不要写乱当前时间线：{{value}}",
-        "characterStates": "- 不要写错当前人物状态：{{value}}"
+        "characterStates": "- 不要写错当前人物状态：{{value}}",
+        "characterBios": "- 不要违背人物小传锁定的硬属性：{{value}}"
       },
       "nextChapterAdvice": {
         "title": "## 下一章推进建议",

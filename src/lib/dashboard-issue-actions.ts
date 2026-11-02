@@ -7,6 +7,7 @@ import {
 } from "@/lib/chapter-selection"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { normalizePath } from "@/lib/path-utils"
+import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
 
 export interface DashboardIssueAnchor {
   evidence: string
@@ -130,6 +131,7 @@ export function buildDashboardRewriteMessages(
       role: "system",
       content: [
         "你是长篇小说编辑。",
+        buildHumanWritingDirective(),
         "请根据问题说明和修改建议，直接改写给定正文片段。",
         "不要改变未被要求修改的剧情事实、人物关系、章节时序和关键信息。",
         "只输出修改后的正文片段，不要解释，不要加标题，不要加引号。",
@@ -161,6 +163,8 @@ export function buildFactCheckInsertMessages(
       content: [
         "你是长篇小说编辑。",
         "请根据事实检查问题，为当前章节补写一小段必要的过渡事件。",
+        buildHumanWritingDirective(),
+        "仅对 insert_text 的正文应用文风；anchor_text 必须原样复制，JSON格式优先。",
         "目标是补足中间因果、移动过程、物品转移或状态变化支撑，而不是整章重写。",
         "不要删除原文已有内容，不要改变章节主线，不要改动无关人物、时间线和设定。",
         "你必须先从当前章节正文中选择一个合适的插入锚点，再输出要插入的正文。",

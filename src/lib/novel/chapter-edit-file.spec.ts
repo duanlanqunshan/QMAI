@@ -14,6 +14,18 @@ created: 2026-06-01
 这里是原始正文。
 `
 
+const ORIGINAL_CHAPTER_WITH_SUBTITLE = `---
+type: chapter
+chapter_number: 12
+chapter_status: draft
+title: "第12章 风雪夜归人"
+---
+
+# 第12章 风雪夜归人
+
+这里是原始正文。
+`
+
 describe("normalizeChapterEditFile", () => {
   it("forces chapter_number and title to match the target chapter", () => {
     const result = normalizeChapterEditFile({
@@ -53,6 +65,20 @@ chapter_status: draft
       expect(result.content).toContain("chapter_number: 12")
       expect(result.content).toContain("created: 2026-06-01")
       expect(result.content).toContain("这里是模型修改后的正文。")
+    }
+  })
+
+  it("preserves the original chapter subtitle when normalizing an edited body", () => {
+    const result = normalizeChapterEditFile({
+      targetChapterNumber: 12,
+      content: `# 第12章\n\n这里是模型修改后的正文。`,
+      originalContent: ORIGINAL_CHAPTER_WITH_SUBTITLE,
+    })
+
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.content).toContain('title: "第12章 风雪夜归人"')
+      expect(result.content).toContain("# 第12章 风雪夜归人")
     }
   })
 

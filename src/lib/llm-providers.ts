@@ -360,6 +360,11 @@ function isDeepSeekEndpoint(config: LlmConfig): boolean {
   return /deepseek/i.test(config.model) || /deepseek/i.test(config.customEndpoint)
 }
 
+function isZhipuGlmModel(config: LlmConfig): boolean {
+  return /glm/i.test(config.model)
+    || /bigmodel\.cn|api\.z\.ai/i.test(config.customEndpoint)
+}
+
 function isQwenThinkingModel(model: string): boolean {
   return /qwen[-_]?3/i.test(model)
 }
@@ -436,6 +441,20 @@ function buildOpenAiCompatibleBody(
   adaptOpenAiStrictCompletionBody(config, body)
   adaptKimiBody(config, body)
   adaptNvidiaNimBody(config, body)
+
+  if (isZhipuGlmModel(config)) {
+    // GLM（智谱/z.ai）思考控制：GLM-4.5+ 等思考型模型默认开启思考，且思考 token 计入
+    // max_tokens 输出预算——深度写作以 effort=high 请求时，思考可耗尽全部 1.6万 token，
+    // 流以"正常结束"收场但可见正文 0 字（finish_reason=length 时模型还在思考）。
+    // 与 DeepSeek 分支同理：off → 显式 disabled；显式非 auto → 显式 enabled。
+    // GLM 不支持 OpenAI 的 reasoning_effort 参数，不要发送。
+    if (reasoning.mode === "off") {
+      body.thinking = { type: "disabled" }
+    } else if (reasoning.mode !== "auto") {
+      body.thinking = { type: "enabled" }
+    }
+    return body
+  }
 
   if (isDeepSeekEndpoint(config)) {
     // DeepSeek V4 thinking mode. `thinking.type=disabled` is the most

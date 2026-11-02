@@ -2,7 +2,7 @@ import { create } from "zustand"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
 import type { LintResult } from "@/lib/lint"
-import type { NovelReviewResult } from "@/lib/novel/review-adapter"
+import type { NovelReviewResult, ReviewLoadedContext } from "@/lib/novel/review-adapter"
 import type { DimensionReviewResult, SixReviewDimensionKey } from "@/lib/novel/dimension-review-adapter"
 import type { MaterialAnalysisResult } from "@/lib/novel/material-analyze"
 import type { TrashItem } from "@/lib/trash"
@@ -148,6 +148,14 @@ interface SearchApiConfig {
 
 interface EmbeddingConfig {
   enabled: boolean
+  /**
+   * Embedding 来源：`api`（默认，HTTP 端点）或 `local-onnx`（桌面端内置
+   * transformers.js 直接加载本地 ONNX 模型目录，完全离线推理）。
+   * 缺省视为 `api`，旧配置无需迁移。
+   */
+  provider?: "api" | "local-onnx"
+  /** local-onnx 模式下的模型目录（HuggingFace hub 缓存根/models-- 目录/snapshot 目录均可，加载时自动探测）。 */
+  localModelDir?: string
   endpoint: string // e.g. "http://127.0.0.1:1234/v1/embeddings"
   apiKey: string
   model: string // e.g. "text-embedding-qwen3-embedding-0.6b"
@@ -300,6 +308,8 @@ export interface NovelConfig {
   summaryLlm: NovelTaskLlmConfig
   extractLlm: NovelTaskLlmConfig
   materialImportLlm: NovelTaskLlmConfig
+  /** 写作模式：true=深度思考（默认），false=普通模式。按项目记忆，切项目时跟随 novelConfig 自动切换。 */
+  deepChapterEnabled: boolean
 }
 
 export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
@@ -320,6 +330,7 @@ export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
   summaryLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
   extractLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
   materialImportLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
+  deepChapterEnabled: true,
 }
 
 export interface RevisionFeedbackWindowConfig {
@@ -441,11 +452,10 @@ export interface ReviewRunState extends AsyncTaskState {
   dimensionThinking?: Partial<Record<SixReviewDimensionKey, string>>
   activeDimension?: SixReviewDimensionKey
   dimensionProgress?: string
-  // 透明化字段：让 UI 能展示当前用哪个模型、跑到第几阶段
+  // 透明化字段：让 UI 能展示当前用哪个模型、加载了哪些参考资料
   modelName?: string
-  // AI 审稿7阶段进度（4次runReviewStage = 4个批次）
-  currentStageIndex?: number
-  currentStageTitle?: string
+  // 【已加载的写作参考资料】emoji 中文清单数据源，审稿开始前由 onContextLoaded 回传
+  loadedContext?: ReviewLoadedContext
   // 审稿开始时间，用于显示已耗时
   startedAtMs?: number
 }

@@ -23,7 +23,7 @@ import { detectLanguage } from "@/lib/detect-language"
 import { getHtmlLang, getTextDirection } from "@/lib/language-metadata"
 import { MermaidDiagram, unwrapMermaidPre } from "@/components/mermaid-diagram"
 import { canContinueUnfinishedDeepChapter } from "./chat-resume"
-import { getCopyableAssistantContent } from "@/lib/chat-copy-content"
+import { getCopyableAssistantContent, splitCreativeBasisNote } from "@/lib/chat-copy-content"
 
 interface ChatMessageProps {
   message: DisplayMessage
@@ -54,7 +54,7 @@ export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode,
     || (isAssistant && !message.discarded && (hovered || (novelMode && isLastAssistant)))
     || (isLastAssistant && onRegenerate)
     || (canResumeUnfinished)
-    || (novelMode && isLastAssistant && (onSaveAsChapter || onContinueNextChapter)),
+    || (isLastAssistant && (onSaveAsChapter || onContinueNextChapter)),
   )
 
   return (
@@ -126,7 +126,9 @@ export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode,
                 ? "border-primary-foreground/10 bg-primary-foreground/5"
                 : "border-border/60 bg-muted/20"
             }`}>
-              {isAssistant && !message.discarded && <CitedReferencesPanel content={message.content} savedReferences={message.references} />}
+              {isAssistant && !message.discarded && (message.contextReport || (message.references?.length ?? 0) > 0) && (
+                <ContextReportPanel report={message.contextReport} references={message.references} content={message.content} />
+              )}
               {isAssistant && !message.discarded && (
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   {canResumeUnfinished && (
@@ -134,7 +136,7 @@ export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode,
                       这次深度生成已经完成了部分思考过程。点击“继续未完成”会基于上方已有阶段继续往后生成，通常比“重新生成”更节省 token；如果前面的思考方向本身不对，再使用“重新生成”。
                     </div>
                   )}
-                  {novelMode && isLastAssistant && onSaveAsChapter && (
+                  {isLastAssistant && onSaveAsChapter && (
                     <button
                       type="button"
                       onClick={() => onSaveAsChapter(message.content)}
@@ -188,6 +190,17 @@ export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode,
         </div>
       </div>
     </div>
+  )
+}
+
+function CreativeBasisNoteBlock({ note }: { note: string }) {
+  return (
+    <details className="mt-3 rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+      <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground">
+        创作依据说明（仅参考，不会保存进章节正文）
+      </summary>
+      <p className="mt-1.5 whitespace-pre-wrap break-words leading-5">{note}</p>
+    </details>
   )
 }
 
@@ -476,6 +489,45 @@ function CitedReferencesPanel({ content, savedReferences }: { content: string; s
   )
 }
 
+function ContextReportPanel({
+  report,
+  references,
+  content,
+}: {
+  report?: import("@/stores/chat-store").MessageContextReport
+  references?: CitedPage[]
+  content: string
+}) {
+  const [expanded, setExpanded] = useState(false)
+  if (!report) {
+    return <CitedReferencesPanel content={content} savedReferences={references} />
+  }
+  const injected = report.items.filter((item) => item.status === "injected" || item.status === "style")
+  const attention = report.items.filter((item) => item.status !== "injected" && item.status !== "style")
+  return (
+    <div className="mb-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-2 text-[11px]">
+      <button type="button" onClick={() => setExpanded((value) => !value)} className="flex w-full items-center gap-1.5 text-left font-medium text-foreground">
+        <FileText className="h-3 w-3" />
+        <span>{report.title}</span>
+        <span className="ml-auto text-muted-foreground">已注入 {injected.length} 项{report.promptChars ? ` · 约 ${report.promptChars} 字` : ""}</span>
+        {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+      </button>
+      {expanded ? (
+        <div className="mt-2 space-y-1.5 border-t border-border/50 pt-2">
+          {report.humanWritingEnabled && <div className="text-emerald-700 dark:text-emerald-400">始终启用：Human Writing 写作风格规则</div>}
+          {report.items.map((item, index) => {
+            const statusText = item.status === "injected" ? "已注入" : item.status === "style" ? "风格规则" : item.status === "missing" ? "未找到/未配置" : item.status === "failed" ? "读取失败" : item.status === "truncated" ? "已裁剪" : "未注入"
+            const statusClass = item.status === "injected" || item.status === "style" ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"
+            return <div key={`${item.title}-${index}`} className="flex flex-wrap gap-x-2"><span className={statusClass}>[{statusText}]</span><span className="font-medium">{item.title}</span>{item.chars ? <span className="text-muted-foreground">{item.chars} 字</span> : null}{item.detail ? <span className="text-muted-foreground">— {item.detail}</span> : null}</div>
+          })}
+          {references?.length ? <div className="mt-1 border-t border-border/50 pt-1"><CitedReferencesPanel content={content} savedReferences={references} /></div> : null}
+          {attention.length === 0 && <div className="text-muted-foreground">无缺失或裁剪项。</div>}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 
 /**
  * Extract cited wiki pages from the hidden <!-- cited: 1, 3, 5 --> comment.
@@ -593,6 +645,13 @@ function AgentAwareContent({ content, projectPath }: { content: string; projectP
     return parseAgentResponse(content)
   }, [content])
 
+  // 「创作依据说明」段与正文视觉区分：正文正常渲染，说明折叠为次要参考块
+  //（不入章节库，见 handleSaveAsChapter 的剥离逻辑）。
+  const { prose, note } = useMemo(
+    () => splitCreativeBasisNote(parsed.textContent || content),
+    [parsed.textContent, content],
+  )
+
   const handleApply = useCallback(async (edits: import("@/lib/novel/agent-parser").FileEditAction[]) => {
     if (!projectPath) return []
     const { applyFileEdits } = await import("@/lib/novel/agent-tools")
@@ -609,7 +668,8 @@ function AgentAwareContent({ content, projectPath }: { content: string; projectP
 
   return (
     <>
-      <MarkdownContent content={parsed.textContent || content} />
+      <MarkdownContent content={prose} />
+      {note ? <CreativeBasisNoteBlock note={note} /> : null}
       {parsed.hasEdits && !dismissed && projectPath ? (
         <FileEditPreview
           edits={parsed.edits}

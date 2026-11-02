@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { routeTask } from "./task-router"
+import { routeTask, isProseChapterRequestInOutlinePanel } from "./task-router"
 
 describe("routeTask chapter generation", () => {
   it("routes continue-next-chapter requests into chapter generation flow", () => {
@@ -49,5 +49,31 @@ describe("routeTask chapter generation", () => {
 
     expect(route.intent).toBe("write_chapter")
     expect(route.chapterNumber).toBe(5)
+  })
+})
+
+describe("isProseChapterRequestInOutlinePanel", () => {
+  it("detects prose requests based on an outline", () => {
+    expect(isProseChapterRequestInOutlinePanel("根据细纲写第1章")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("按照大纲写正文")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("生成第1章正文")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("请根据第八章章纲生成正文")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("根据细纲写第1章正文")).toBe(true)
+  })
+
+  it("detects prose requests with filler words between basis and outline words", () => {
+    expect(isProseChapterRequestInOutlinePanel("根据以下章纲写第1章")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("依照上述细纲写第2章")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("按照前面给出的总大纲写第3章")).toBe(true)
+    expect(isProseChapterRequestInOutlinePanel("参照这份大纲写第1章")).toBe(true)
+  })
+
+  it("does not treat outline-generation requests as prose requests", () => {
+    expect(isProseChapterRequestInOutlinePanel("生成第1章细纲")).toBe(false)
+    expect(isProseChapterRequestInOutlinePanel("根据总大纲生成第1章细纲")).toBe(false)
+    expect(isProseChapterRequestInOutlinePanel("细化第1章细纲，重点写冲突")).toBe(false)
+    expect(isProseChapterRequestInOutlinePanel("根据第1章正文更新细纲")).toBe(false)
+    expect(isProseChapterRequestInOutlinePanel("结合大纲写第1章的场景分解")).toBe(false)
+    expect(isProseChapterRequestInOutlinePanel("")).toBe(false)
   })
 })

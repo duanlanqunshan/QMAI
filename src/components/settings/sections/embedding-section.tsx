@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
-import { ChevronDown, ChevronRight } from "lucide-react"
+import { ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -12,6 +12,8 @@ import {
   getLastEmbeddingError,
   legacyVectorRowCount,
 } from "@/lib/embedding"
+import { detectWebgpuAvailable, downloadMissingModelFiles, probeLocalModelDir, type LocalModelProbe } from "@/lib/embedding/local-onnx"
+import { isTauri, pickDirectory } from "@/lib/platform"
 import { fetchEmbeddingModelList } from "@/lib/settings-model-list"
 import { testSettingsEmbeddingModel } from "@/lib/settings-model-test"
 import { ModelSelectInput } from "../model-select-input"
@@ -61,6 +63,100 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
     success: boolean
     message: string
   } | null>(null)
+  const [localProbe, setLocalProbe] = useState<LocalModelProbe | null>(null)
+  const [probeLoading, setProbeLoading] = useState(false)
+  const [localProbeError, setLocalProbeError] = useState<string | null>(null)
+  const [fixState, setFixState] = useState<{ running: boolean; message: string | null; success: boolean }>({
+    running: false,
+    message: null,
+    success: false,
+  })
+
+  // 探测本地模型目录（仅桌面端；目录变化时重新探测）
+  useEffect(() => {
+    if (!isTauri()) {
+      setLocalProbe(null)
+      setLocalProbeError(null)
+      return
+    }
+    const dir = draft.embeddingLocalModelDir.trim()
+    if (!dir) {
+      setLocalProbe(null)
+      setLocalProbeError(null)
+      return
+    }
+    let cancelled = false
+    setProbeLoading(true)
+    setLocalProbeError(null)
+    probeLocalModelDir(dir)
+      .then((probe) => {
+        if (!cancelled) setLocalProbe(probe)
+      })
+      .catch((err) => {
+        // 探测失败必须可见（目录不可读/路径无效等），静默吞错会让"测试无反应"无从排查
+        if (!cancelled) {
+          setLocalProbe(null)
+          setLocalProbeError(err instanceof Error ? err.message : String(err))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setProbeLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [draft.embeddingLocalModelDir])
+
+  // 环境诊断（本地模式排查用）：桌面环境 + WebGPU 可用性；构建时间用于确认运行的版本
+  const [diagnostics, setDiagnostics] = useState<{ desktop: boolean; webgpu: boolean | null } | null>(null)
+  useEffect(() => {
+    const desktop = isTauri()
+    if (!desktop) {
+      setDiagnostics({ desktop: false, webgpu: null })
+      return
+    }
+    let cancelled = false
+    void detectWebgpuAvailable()
+      .then((webgpu) => {
+        if (!cancelled) setDiagnostics({ desktop, webgpu })
+      })
+      .catch(() => {
+        if (!cancelled) setDiagnostics({ desktop, webgpu: false })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const handlePickLocalModelDir = useCallback(async () => {
+    const selected = await pickDirectory()
+    if (selected) setDraft("embeddingLocalModelDir", selected)
+  }, [setDraft])
+
+  const handleFixMissingFiles = useCallback(async () => {
+    if (!localProbe) return
+    const files = [...localProbe.missing, ...localProbe.optionalMissing]
+    if (files.length === 0) return
+    setFixState({ running: true, message: null, success: false })
+    try {
+      const downloaded = await downloadMissingModelFiles(localProbe, files)
+      const reprobe = await probeLocalModelDir(draft.embeddingLocalModelDir.trim())
+      setLocalProbe(reprobe)
+      setFixState({
+        running: false,
+        success: true,
+        message: downloaded.length > 0
+          ? `已补齐：${downloaded.join("、")}。${reprobe.status === "ready" ? "模型已可用。" : ""}`
+          : "所有文件均已存在，无需补齐。",
+      })
+    } catch (error) {
+      setFixState({
+        running: false,
+        success: false,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }, [localProbe, draft.embeddingLocalModelDir])
 
   const refreshStats = useCallback(async () => {
     if (!project) return
@@ -105,54 +201,75 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
 
   const showLegacyMigration =
     legacyCount > 0 && (chunkCount === null || chunkCount === 0)
-  const hasConfig = Boolean(draft.embeddingEndpoint || draft.embeddingModel)
+  const hasConfig = Boolean(
+    draft.embeddingEndpoint ||
+    draft.embeddingModel ||
+    (draft.embeddingProvider === "local-onnx" && draft.embeddingLocalModelDir.trim()),
+  )
 
   const handleOpenPanel = useCallback(() => {
     setExpanded((prev) => !prev)
   }, [])
 
   const handleTestModel = useCallback(async () => {
-    const hasModel = draft.embeddingModel.trim().length > 0
+    // 最外层兜底：任何未预期异常（含同步抛错）都必须给用户可见反馈，
+    // 绝不允许"点了没反应"——那会让问题无从排查。
+    try {
+      const isLocalOnnx = draft.embeddingProvider === "local-onnx"
+      const hasModel = isLocalOnnx
+        ? draft.embeddingLocalModelDir.trim().length > 0
+        : draft.embeddingModel.trim().length > 0
 
-    if (hasModel) {
-      setTestState({
-        loading: true,
-        success: false,
-        message: t("settings.sections.shared.testing"),
-      })
-
-      try {
-        const result = await testSettingsEmbeddingModel({
-          enabled: true,
-          endpoint: draft.embeddingEndpoint,
-          apiKey: draft.embeddingApiKey,
-          model: draft.embeddingModel,
-          outputDimensionality: draft.embeddingOutputDimensionality,
-          maxChunkChars: draft.embeddingMaxChunkChars,
-          overlapChunkChars: draft.embeddingOverlapChunkChars,
-        })
+      if (hasModel) {
         setTestState({
-          loading: false,
-          success: true,
-          message: t("settings.sections.embedding.testSuccessWithDimensions", {
-            model: result.model,
-            dimensions: result.dimensions,
-          }),
-        })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        setTestState({
-          loading: false,
+          loading: true,
           success: false,
-          message: t("settings.sections.shared.testFailed", {
-            message,
-          }),
+          message: isLocalOnnx
+            ? "正在加载本地模型并测试（首次加载权重可能需要十几秒）…"
+            : t("settings.sections.shared.testing"),
         })
-        return
+
+        try {
+          const result = await testSettingsEmbeddingModel({
+            enabled: true,
+            provider: draft.embeddingProvider,
+            localModelDir: draft.embeddingLocalModelDir,
+            endpoint: draft.embeddingEndpoint,
+            apiKey: draft.embeddingApiKey,
+            model: draft.embeddingModel,
+            outputDimensionality: draft.embeddingOutputDimensionality,
+            maxChunkChars: draft.embeddingMaxChunkChars,
+            overlapChunkChars: draft.embeddingOverlapChunkChars,
+          })
+          setTestState({
+            loading: false,
+            success: true,
+            message: t("settings.sections.embedding.testSuccessWithDimensions", {
+              model: result.model,
+              dimensions: result.dimensions,
+            }) + (result.device
+              ? `（${result.device === "webgpu"
+                ? t("settings.sections.embedding.deviceWebgpu")
+                : t("settings.sections.embedding.deviceWasm")}）`
+              : ""),
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          setTestState({
+            loading: false,
+            success: false,
+            message: t("settings.sections.shared.testFailed", {
+              message,
+            }),
+          })
+          return
+        }
+      } else {
+        setTestState(null)
       }
-    } else {
-      setTestState(null)
-    }
+
+    // 本地 ONNX 模式没有远端模型列表可拉，测试通过即完成
+    if (draft.embeddingProvider === "local-onnx") return
 
     setModelListState({
       loading: true,
@@ -185,13 +302,23 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
         }),
       })
     }
+    } catch (outerError) {
+      console.error("[EmbeddingSection] 测试流程异常:", outerError)
+      setTestState({
+        loading: false,
+        success: false,
+        message: `测试异常：${outerError instanceof Error ? outerError.message : String(outerError)}`,
+      })
+    }
   }, [
     draft.embeddingApiKey,
     draft.embeddingEndpoint,
+    draft.embeddingLocalModelDir,
     draft.embeddingMaxChunkChars,
     draft.embeddingModel,
     draft.embeddingOutputDimensionality,
     draft.embeddingOverlapChunkChars,
+    draft.embeddingProvider,
     t,
   ])
 
@@ -268,6 +395,169 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
         {expanded && (
           <div className="space-y-4 border-t bg-background/50 px-4 py-3">
             <div className="space-y-2">
+              <Label>{t("settings.sections.embedding.providerLabel")}</Label>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={draft.embeddingProvider !== "local-onnx" ? "default" : "outline"}
+                  onClick={() => setDraft("embeddingProvider", "api")}
+                >
+                  {t("settings.sections.embedding.providerApi")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={draft.embeddingProvider === "local-onnx" ? "default" : "outline"}
+                  onClick={() => setDraft("embeddingProvider", "local-onnx")}
+                  disabled={!isTauri()}
+                  title={!isTauri() ? t("settings.sections.embedding.localDesktopOnly") : undefined}
+                >
+                  {t("settings.sections.embedding.providerLocal")}
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.sections.embedding.providerHint")}
+              </p>
+            </div>
+
+            {draft.embeddingProvider === "local-onnx" && (
+              <div className="space-y-2">
+                <Label>{t("settings.sections.embedding.localModelDir")}</Label>
+                <div className="flex gap-2">
+                  <Input
+                    value={draft.embeddingLocalModelDir}
+                    onChange={(e) => setDraft("embeddingLocalModelDir", e.target.value)}
+                    placeholder="D:\mempalace\hub\models--onnx-community--embeddinggemma-300m-ONNX"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => void handlePickLocalModelDir()}
+                  >
+                    <FolderOpen className="mr-1 h-4 w-4" />
+                    {t("settings.sections.embedding.browseDir")}
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {t("settings.sections.embedding.localModelDirHint")}
+                </p>
+
+                {probeLoading && (
+                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    {t("settings.sections.embedding.probing")}
+                  </p>
+                )}
+
+                {!probeLoading && !localProbe && localProbeError && (
+                  <div className="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-2.5 text-xs">
+                    <p className="font-medium text-destructive">探测模型目录失败</p>
+                    <p className="text-muted-foreground">{localProbeError}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      请确认路径存在且可读，或用"浏览…"重新选择模型目录。
+                    </p>
+                  </div>
+                )}
+
+                {!probeLoading && localProbe && (
+                  <div
+                    className={`space-y-1.5 rounded-md border p-2.5 text-xs ${
+                      localProbe.status === "ready"
+                        ? "border-emerald-500/40 bg-emerald-500/5"
+                        : localProbe.status === "missing_files"
+                          ? "border-amber-500/40 bg-amber-500/5"
+                          : "border-destructive/40 bg-destructive/5"
+                    }`}
+                  >
+                    {localProbe.status === "ready" && (
+                      <p className="text-emerald-700 dark:text-emerald-400">
+                        {t("settings.sections.embedding.probeReady", {
+                          file: localProbe.onnxFile ?? "",
+                          dtype: localProbe.dtype ?? "",
+                        })}
+                      </p>
+                    )}
+                    {localProbe.status === "missing_files" && (
+                      <>
+                        <p className="font-medium text-amber-700 dark:text-amber-400">
+                          {t("settings.sections.embedding.probeMissing")}
+                        </p>
+                        {localProbe.missing.length > 0 && (
+                          <p className="text-muted-foreground">
+                            {t("settings.sections.embedding.probeMissingRequired", {
+                              files: localProbe.missing.join("、"),
+                            })}
+                          </p>
+                        )}
+                        {!localProbe.onnxFile && (
+                          <p className="text-muted-foreground">
+                            {t("settings.sections.embedding.probeNoWeights")}
+                          </p>
+                        )}
+                        {localProbe.repoId && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={fixState.running}
+                            onClick={() => void handleFixMissingFiles()}
+                          >
+                            {fixState.running
+                              ? t("settings.sections.shared.testing")
+                              : t("settings.sections.embedding.fixMissing")}
+                          </Button>
+                        )}
+                      </>
+                    )}
+                    {localProbe.status === "invalid" && (
+                      <p className="text-destructive">
+                        {t("settings.sections.embedding.probeInvalid")}
+                      </p>
+                    )}
+                    {fixState.message && (
+                      <p className={fixState.success ? "text-emerald-600" : "text-destructive"}>
+                        {fixState.message}
+                      </p>
+                    )}
+                    <p className="break-all text-[11px] text-muted-foreground">
+                      {t("settings.sections.embedding.probeRoot", { dir: localProbe.modelRoot ?? "" })}
+                    </p>
+                  </div>
+                )}
+
+                {diagnostics && (
+                  <div className="space-y-0.5 rounded-md border border-dashed p-2 text-[11px] leading-relaxed text-muted-foreground">
+                    <div className="font-medium">环境诊断（排查用）</div>
+                    <div>
+                      构建时间：
+                      {typeof __BUILD_TIME__ === "string"
+                        ? new Date(__BUILD_TIME__).toLocaleString("zh-CN", { hour12: false })
+                        : "未知"}
+                    </div>
+                    <div>桌面环境：{diagnostics.desktop ? "✓ 是" : "✗ 否（Web 模式不支持本地模型）"}</div>
+                    <div>
+                      WebGPU：
+                      {diagnostics.webgpu === null
+                        ? "检测中…"
+                        : diagnostics.webgpu
+                          ? "✓ 可用（本地推理将使用 GPU 加速）"
+                          : "✗ 不可用（本地推理将回退 CPU）"}
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-xs text-muted-foreground">
+                  {t("settings.sections.embedding.localPerfHint")}
+                </p>
+              </div>
+            )}
+
+            {draft.embeddingProvider !== "local-onnx" && (
+            <>
+            <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
                 <Label>{t("settings.sections.embedding.endpoint")}</Label>
                 <ResourceLink
@@ -295,6 +585,8 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
                 placeholder={t("settings.sections.embedding.apiKeyPlaceholder")}
               />
             </div>
+            </>
+            )}
 
             <div className="space-y-2">
               <Button
@@ -320,6 +612,8 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
               ) : null}
             </div>
 
+            {draft.embeddingProvider !== "local-onnx" && (
+            <>
             <div className="space-y-2">
               <Label>{t("settings.sections.embedding.model")}</Label>
               <ModelSelectInput
@@ -347,6 +641,8 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
                 {t("settings.sections.embedding.outputDimensionalityHint")}
               </p>
             </div>
+            </>
+            )}
 
             <div className="space-y-3 rounded-md border p-3">
               <div className="text-sm font-medium">

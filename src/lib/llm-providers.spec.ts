@@ -49,6 +49,36 @@ describe("llm provider reasoning options", () => {
     expect(body).not.toHaveProperty("reasoning_effort")
   })
 
+  it("disables GLM thinking when reasoning is off (thinking tokens share max_tokens budget)", () => {
+    const body = requestBody(customConfig({
+      model: "glm-5.3-flash",
+      reasoning: { mode: "off" },
+    }))
+
+    expect(body.thinking).toEqual({ type: "disabled" })
+    expect(body).not.toHaveProperty("reasoning_effort")
+  })
+
+  it("sends explicit thinking enabled for GLM explicit reasoning modes without reasoning_effort", () => {
+    const body = requestBody(customConfig({
+      model: "glm-5.3-flash",
+      reasoning: { mode: "high" },
+    }))
+
+    expect(body.thinking).toEqual({ type: "enabled" })
+    expect(body).not.toHaveProperty("reasoning_effort")
+  })
+
+  it("detects GLM by z.ai endpoint even with a non-glm model name", () => {
+    const body = requestBody(customConfig({
+      model: "some-model",
+      customEndpoint: "https://api.z.ai/api/paas/v4",
+      reasoning: { mode: "off" },
+    }))
+
+    expect(body.thinking).toEqual({ type: "disabled" })
+  })
+
   it.each<ReasoningMode>(["max", "custom"])("maps Responses API %s reasoning to high effort", (mode) => {
     const body = requestBody(customConfig({
       apiMode: "responses",
