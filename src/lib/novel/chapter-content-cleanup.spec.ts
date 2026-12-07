@@ -33,6 +33,22 @@ describe("cleanGeneratedChapterContentForSave", () => {
     expect(result).toContain("正文内容")
   })
 
+  it("剥掉模型复制的标题规则元说明，保留正文对白", () => {
+    const input = "第2章（章纲仅有纯章号，无真实章名；正文标题严格使用 # 第2章，不另拟名、不重复章号，标题只出现一次。）\n\n“我不知道。”\n\n陆衡答得太快。"
+    const result = cleanGeneratedChapterContentForSave(input, { preserveLeadingChapterTitle: true })
+
+    expect(result).not.toContain("章纲仅有纯章号")
+    expect(result).not.toContain("不另拟名")
+    expect(result).toContain("“我不知道。”")
+    expect(result).toContain("陆衡答得太快")
+  })
+
+  it("不误删正当首行标题中的括号", () => {
+    const result = cleanGeneratedChapterContentForSave("第3章（标题背后）\n\n正文", { preserveLeadingChapterTitle: true })
+
+    expect(result).toContain("第3章（标题背后）")
+  })
+
   it("strips leading blockquote and hr even when preserving chapter title", () => {
     const input = "> 一些前言\n\n---\n\n# 第6章 不肯消失的人\n\n正文\n"
     const result = cleanGeneratedChapterContentForSave(input, { preserveLeadingChapterTitle: true })

@@ -21,6 +21,55 @@ export interface ChapterEditPatch {
 export interface ParsedChapterEditPatches {
   patches: ChapterEditPatch[]
   truncated: boolean
+  /** true 表示标准格式没解析出补丁、靠宽松容错拿到——调用方据此走「合成全文供确认」而非自动写回。 */
+  loose: boolean
+}
+
+/**
+ * 容错解析畸形 SEARCH/REPLACE 块。按「【第N章】」切块，逐块识别：
+ *  - SEARCH 标记（允许同行内容或标记后空行）
+ *  - 可选的 ======= 分隔符（前后空行/全角空格缩进）
+ *  - REPLACE 闭合（裸 REPLACE 或 >>>>>>> REPLACE 均可）
+ * 只在标准解析拿不到任何补丁时调用；例子见上方注释。
+ */
+function parseLooseEditPatches(normalized: string): ChapterEditPatch[] {
+  const patches: ChapterEditPatch[] = []
+  const chapterRe = /【第(\d+)章】/g
+  const chapters = [...normalized.matchAll(chapterRe)]
+  for (let i = 0; i < chapters.length; i += 1) {
+    const current = chapters[i]!
+    const start = (current.index ?? 0) + current[0].length
+    const end = i + 1 < chapters.length ? chapters[i + 1]!.index ?? normalized.length : normalized.length
+    const chunk = normalized.slice(start, end)
+
+    const searchMark = /<<<<<<<[ \t]*SEARCH[ \t]*/i.exec(chunk)
+    if (!searchMark) continue
+    // 先去掉末尾闭合标记（裸 REPLACE 或 >>>>>>> REPLACE，允许前有空行/缩进）
+    const body = chunk
+      .slice((searchMark.index ?? 0) + searchMark[0].length)
+      .replace(/[\s]*(?:>>>>>>>[\t ]*)?REPLACE[\s]*$/, "")
+
+    let searchPart = body
+    let replacementPart = ""
+    const sepPos = body.search(/\n[ \t]*=======[ \t]*\n/)
+    if (sepPos >= 0) {
+      // 有 ======= 分隔符：前后依次为 search / replacement
+      searchPart = body.slice(0, sepPos)
+      replacementPart = body.slice(sepPos).replace(/^\n[ \t]*=======[ \t]*\n/, "")
+    } else {
+      // 无分隔符：按换行切行，第一行 search、其余为 replacement
+      const parts = body.split("\n").map((part) => part.trim()).filter(Boolean)
+      if (parts.length < 2) continue
+      searchPart = parts[0]!
+      replacementPart = parts.slice(1).join("\n")
+    }
+
+    const search = searchPart.trim()
+    const replacement = replacementPart.trim()
+    if (!search || !replacement || /(?:<<<<<<<|=======|>>>>>>>)/.test(replacement)) continue
+    patches.push({ chapterNumber: Number.parseInt(current[1]!, 10), search, replacement })
+  }
+  return patches
 }
 
 export function parseChapterEditPatches(content: string): ParsedChapterEditPatches {
@@ -40,11 +89,24 @@ export function parseChapterEditPatches(content: string): ParsedChapterEditPatch
   const blockStartCount = (normalized.match(/<<<<<<< SEARCH/g) ?? []).length
   const blockEndCount = (normalized.match(/>>>>>>> REPLACE/g) ?? []).length
 
+  // 兜底：模型输出格式不完整时按章标记切块容错解析，只在标准格式一个补丁都解析不出时启用。
+  // 用户实测畸形格式（两种都覆盖）：
+  //   A) <<<<<<< SEARCH“原文”他说…\n“改文”她说…\nREPLACE      （无分隔符，同行+对照行）
+  //   B) <<<<<<< SEARCH\n\n　　原文\n\n=======\n\n　　改文\n\nREPLACE  （标记后空行+全角缩进+裸闭合）
+  // 必须同时具备章标记、SEARCH 标记、改文与 REPLACE 闭合，避免把普通正文误判成补丁。
+  if (patches.length === 0) {
+    const loosePatches = parseLooseEditPatches(normalized)
+    if (loosePatches.length > 0) {
+      const starts = (normalized.match(/<<<<<<</g) ?? []).length
+      return { patches: loosePatches, truncated: loosePatches.length !== starts, loose: true }
+    }
+  }
+
   // 开/闭标记计数不一致 = 至少有一个块未闭合 = 末尾被截断或结构异常。
   // 保留已闭合的有效块（前置的、解析器抓到的），残块忽略——不再整次否定。
   const truncated = blockStartCount !== blockEndCount || patches.length !== blockStartCount
 
-  return { patches, truncated }
+  return { patches, truncated, loose: false }
 }
 
 export function applyChapterEditPatches(

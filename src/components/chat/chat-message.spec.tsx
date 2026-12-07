@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, expect, it } from "vitest"
-import { StreamingMessage } from "./chat-message"
+import { ChatMessage, StreamingMessage } from "./chat-message"
 import { getDeepChapterToggleButtonClass } from "./chat-panel"
 
 function tenThinkingLines(): string {
@@ -56,6 +56,10 @@ describe("chapter save preview sync regression", () => {
     expect(source).toContain("const nextNum = await getNextChapterNumber(pp)")
     expect(source).toContain("setChapterSaveStatus(`已保存为第${nextNum}章草稿`)")
     expect(source).toContain("setChapterSaveStatus(`已更新第${strategy.targetChapterNumber}章内容`)")
+    // 深度改稿失败：禁止把中断前的分析计划保存为章节，并在开始/失败时清除陈旧成功状态
+    expect(source).toContain("以上是中断前已生成的内容")
+    expect(source).toContain("未保存：这是中断的改稿记录，不是章节正文")
+    expect(source).toContain('setChapterSaveStatus("改稿未完成，未写回任何章节")')
     // 新设计：不再用 body 长度 gate 章节回写——只要选中了一个有效章节就回写。
     // 检测「当前选中章节是否已有正文」的 body 长度判断必须从 chat-panel.tsx 里消失，
     // 否则会重新出现「占位章节被判无正文 → 走 next_chapter 新建下一章」的回归。
@@ -72,13 +76,45 @@ describe("chapter save preview sync regression", () => {
 })
 
 describe("deep chapter unfinished continuation action", () => {
-  it("shows a continuation button and explanation for failed deep chapter thinking", () => {
-    const source = readFileSync(resolve(__dirname, "chat-message.tsx"), "utf8")
+  it("深度改稿失败消息即便附了分析计划也不提供保存到章节库按钮", () => {
+    const html = renderToStaticMarkup(<ChatMessage
+      message={{ id: "failed-deep-edit", role: "assistant", conversationId: "test", timestamp: 0,
+        content: "<think>补丁阶段：开始…</think>\n仅改第2章两处、其余不动：①开篇阿苇质问段改为七张回签八具尸；②统一阿苇人称为她。\n\n---\n\n⚠️ 补丁阶段：无法连接到模型服务，请检查网络或模型设置。\n\n（以上是中断前已生成的内容，供你参考。）" }}
+      novelMode
+      isLastAssistant
+      onContinueUnfinished={() => {}}
+      onSaveAsChapter={() => {}}
+    />)
 
-    expect(source).toContain("onContinueUnfinished")
-    expect(source).toContain("继续未完成")
-    expect(source).toContain("节省 token")
-    expect(source).toContain("canContinueUnfinishedDeepChapter")
+    expect(html).not.toContain(">保存到章节库<")
+  })
+
+  it("只有思考和错误说明、没有正文时不提供保存到章节库按钮", () => {
+    const html = renderToStaticMarkup(<ChatMessage
+      message={{ id: "empty-failed", role: "assistant", conversationId: "test", timestamp: 0,
+        content: "<think>尚未生成正文的思考内容</think>\n已完成阶段：暂无可恢复的阶段产物。\n出错：继续未完成失败：模型只返回思考，没有正文；这段较长的错误说明不是小说内容，不能被保存到章节库。" }}
+      novelMode
+      isLastAssistant
+      onContinueUnfinished={() => {}}
+      onSaveAsChapter={() => {}}
+    />)
+
+    expect(html).toContain("继续未完成")
+    expect(html).not.toContain(">保存到章节库<")
+  })
+
+  it("无可复用阶段时说明将重新请求，而不是声称已经完成产物或更省 token", () => {
+    const html = renderToStaticMarkup(<ChatMessage
+      message={{ id: "failed", role: "assistant", conversationId: "test", timestamp: 0,
+        content: "<think>只有失败思考</think>\n已完成阶段：暂无可恢复的阶段产物。\n出错：继续未完成失败：未返回正文" }}
+      novelMode
+      isLastAssistant
+      onContinueUnfinished={() => {}}
+    />)
+
+    expect(html).toContain("继续未完成")
+    expect(html).toContain("暂无可复用的任务书或正文")
+    expect(html).not.toContain("更节省 token")
   })
 
   it("wires the continuation action through chat panel without rerunning regenerate", () => {
@@ -114,6 +150,126 @@ describe("deep chapter unfinished continuation action", () => {
     // 打开弹窗和章号变化时都会自动重载细纲
     expect(source).toMatch(/handleOpenChapterComposer[\s\S]*readChapterOutlineContent\(project\.path, detectedChapterNumber\)/)
     expect(source).toMatch(/composerChapterNumber[\s\S]*readChapterOutlineContent\(project\.path, parsedChapterNumber\)/)
+  })
+})
+
+describe("chapter quality acknowledgement and retry", () => {
+  it("审稿未完成时保存按钮必须明确确认风险，并提供独立重试审稿", () => {
+    const html = renderToStaticMarkup(<ChatMessage
+      message={{
+        id: "quality-warning",
+        role: "assistant",
+        conversationId: "test",
+        timestamp: 0,
+        content: "# 第2章\n\n正文内容",
+        chapterQuality: {
+          initialReview: "failed",
+          finalReview: "failed",
+          initialReviewMode: "full",
+          finalReviewMode: "full",
+          requiresManualReview: true,
+        },
+      }}
+      novelMode
+      isLastAssistant
+      onSaveAsChapter={() => {}}
+      onRetryReview={() => {}}
+    />)
+
+    expect(html).toContain("本章未完成 AI 审稿或终稿复核")
+    expect(html).toContain("重试审稿")
+    expect(html).toContain("已知晓未审稿，仍保存")
+    expect(html).not.toContain(">保存到章节库<")
+  })
+
+  it("显示非阻断审稿建议的具体问题、证据和修改建议", () => {
+    const html = renderToStaticMarkup(<ChatMessage
+      message={{
+        id: "quality-suggestions",
+        role: "assistant",
+        conversationId: "test",
+        timestamp: 0,
+        content: "# 第2章\n\n正文内容",
+        chapterQuality: {
+          initialReview: "completed",
+          finalReview: "completed",
+          initialReviewMode: "full",
+          finalReviewMode: "full",
+          requiresManualReview: false,
+          reviewIssueSource: "independent",
+          reviewIssues: [
+            { severity: "warning", type: "timeline", message: "报单时刻需要再核对", evidence: "戌末", relatedMemory: "亥正以后才核账", suggestion: "补充时刻对照" },
+            { severity: "info", type: "style", message: "可减少重复措辞", evidence: "没有接话", relatedMemory: "", suggestion: "合并重复句" },
+          ],
+        },
+      }}
+      novelMode
+      isLastAssistant
+      onSaveAsChapter={() => {}}
+    />)
+
+    expect(html).toContain("2 条非阻断建议")
+    expect(html).toContain("报单时刻需要再核对")
+    expect(html).toContain("戌末")
+    expect(html).toContain("补充时刻对照")
+    expect(html).toContain("可减少重复措辞")
+    expect(html).toContain("警告")
+    expect(html).toContain("提示")
+  })
+
+  it("历史同步找不到本章文件时不关联无关的 selectedFile", () => {
+    const source = readFileSync(resolve(__dirname, "chat-panel.tsx"), "utf8")
+
+    expect(source).toContain("sourcePath: historySourcePath ?? undefined")
+    expect(source).not.toContain("sourcePath: historySourcePath ?? selectedFile")
+  })
+
+  it("覆盖当前章节时无章号 H1 不再被补成旧标题", () => {
+    const source = readFileSync(resolve(__dirname, "chat-panel.tsx"), "utf8")
+
+    expect(source).toContain("const cleanedHasChapterTitle = /^#{1,6}\\s+\\S/.test(cleanedContent.trim())")
+  })
+
+  it("独立重试审稿显示断连自动重试状态", () => {
+    const source = readFileSync(resolve(__dirname, "chat-panel.tsx"), "utf8")
+
+    expect(source).toContain('note.includes("连接中断")')
+    expect(source).toContain('note.includes("自动重试")')
+  })
+
+  it("独立重试审稿保留原标题来源", () => {
+    const source = readFileSync(resolve(__dirname, "chat-panel.tsx"), "utf8")
+
+    expect(source).toContain("chapterTitle: assistantMessage.chapterQuality?.chapterTitle")
+  })
+
+  it("审稿与终稿复核完成后恢复普通保存按钮", () => {
+    const html = renderToStaticMarkup(<ChatMessage
+      message={{
+        id: "quality-pass",
+        role: "assistant",
+        conversationId: "test",
+        timestamp: 0,
+        content: "# 第2章\n\n正文内容",
+        chapterQuality: {
+          initialReview: "completed",
+          finalReview: "completed",
+          initialReviewMode: "full",
+          finalReviewMode: "compact",
+          requiresManualReview: false,
+          chapterTitle: { title: "雨夜旧屋", source: "generated", candidates: ["雨夜旧屋"] },
+        },
+      }}
+      novelMode
+      isLastAssistant
+      onSaveAsChapter={() => {}}
+      onRetryReview={() => {}}
+    />)
+
+    expect(html).toContain("章节名称：雨夜旧屋")
+    expect(html).toContain("AI 生成")
+    expect(html).toContain("保存到章节库")
+    expect(html).not.toContain("已知晓未审稿")
   })
 })
 
@@ -166,6 +322,21 @@ describe("chat edit mode write-back safety", () => {
     const source = readFileSync(resolve(__dirname, "chat-panel.tsx"), "utf8")
 
     expect(source).toMatch(/readFile\(item\.chapterPath\)[\s\S]*validateChapterWriteBaseline[\s\S]*backupChapterFile[\s\S]*writeFile/)
+  })
+
+  it("overwrites the live chapter even when a draft drifted during confirmation (2026-11-21)", () => {
+    const source = readFileSync(resolve(__dirname, "chat-panel.tsx"), "utf8")
+
+    // baseline 差异只记录为软提示，不再中止写回（旧逻辑在此 return，草稿被自动规范化后点确认无效）
+    expect(source).toMatch(/validateChapterWriteBaseline\([\s\S]*?\)[\s\S]*?if \(!baseline\.ok\) changedDuringConfirm\.push/)
+    expect(source).not.toMatch(/if \(!baseline\.ok\) \{[\s\S]*?return[\s\S]*?\}/)
+    // 备份覆盖前的磁盘真实内容（草稿可能已被编辑器规范化）
+    expect(source).toContain("content: item.currentContent || item.originalContent")
+    // 按章号重新定位当前真实路径：草稿在确认期间被迁移路径后仍写到有效文件
+    expect(source).toMatch(/findChapterFileByNumber\(pp, item\.chapterNumber\)[\s\S]*?livePath \?\? item\.chapterPath/)
+    expect(source).toContain("await writeFile(targetPath, item.modifiedContent)")
+    // 用户可见的覆盖提示
+    expect(source).toContain("正文在确认期间有变化，已按改写内容覆盖")
   })
 
   it("allows deep multi-chapter editing to write only chapters that received patches", () => {

@@ -48,10 +48,14 @@ import {
   buildContinueUnfinishedDeepChapterPrompt,
   extractContinueUnfinishedDeepChapterContext,
   stripContinueUnfinishedDeepChapterContext,
+  resolveDeepChapterResumeCheckpoint,
+  getContinueUnfinishedDeepChapterNotice,
+  getUnfinishedDeepChapterProse,
+  isFailedDeepChapterMessage,
 } from "./chat-resume"
 import { getCopyableAssistantContent, extractChapterRewriteContent, extractChapterTitle, splitCreativeBasisNote } from "@/lib/chat-copy-content"
 import { buildModelSelectOptions } from "@/components/settings/model-select-input"
-import { resolveChatEditTarget } from "@/lib/novel/chat-edit-mode"
+import { buildChapterWriteSuccessMessage, resolveChatEditTarget } from "@/lib/novel/chat-edit-mode"
 import { buildEditSearchQuery } from "@/lib/novel/chat-edit-mode"
 import { backupChapterFile } from "@/lib/novel/chapter-backup"
 import { saveNovelConfig } from "@/lib/project-store"
@@ -85,6 +89,14 @@ function buildModeSummary(taskType: ChapterTaskType, workflow: ChapterWorkflowMo
   const taskLabel = taskType === "edit_chapter" ? "改章节" : "写章节"
   const workflowLabel = workflow === "deep" ? "深度" : "标准"
   return `当前任务：${taskLabel} · ${workflowLabel}处理`
+}
+
+function extractGeneratedChapterProse(content: string): { prose: string; rewriteExtracted: string | null } {
+  const rewriteExtracted = extractChapterRewriteContent(content)
+  const rawContent = isFailedDeepChapterMessage(content)
+    ? getUnfinishedDeepChapterProse(content)
+    : rewriteExtracted ?? getCopyableAssistantContent(content)
+  return { prose: splitCreativeBasisNote(rawContent).prose, rewriteExtracted }
 }
 
 function findPreviousUserRequest(messages: DisplayMessage[], assistantMessageId: string): string | undefined {
@@ -231,6 +243,7 @@ export function ChatPanel() {
 
   const [chapterSaveStatus, setChapterSaveStatus] = useState<string>("")
   const [isSavingChapter, setIsSavingChapter] = useState(false)
+  const [reviewingMessageId, setReviewingMessageId] = useState<string | null>(null)
   const [pendingSoulDialog, setPendingSoulDialog] = useState({ open: false, summary: "" })
   const [aiChatModelOptions, setAiChatModelOptions] = useState<string[]>([])
   const [showChapterComposer, setShowChapterComposer] = useState(false)
@@ -384,14 +397,15 @@ export function ChatPanel() {
     setIsSavingChapter(true)
     setChapterSaveStatus("")
     try {
-      // 整章重写降级路径：rewriteMessage 形如 "AI 判定...\n\n# 第N章 标题\n\n正文"，
-      // 优先用 extractChapterRewriteContent 剥掉引导语，保留 `# 第N章 标题` 开头的纯正文；
-      // 找不到 `# 第N章` 标题行时回退到 legacy 的 getCopyableAssistantContent 路径。
-      const rewriteExtracted = extractChapterRewriteContent(content)
-      const rawForSave = rewriteExtracted ?? getCopyableAssistantContent(content)
-      // 模型可能在正文尾部附加「创作依据说明」段（写作任务常见，仅参考说明）。
-      // 用户明确要求（2026-11-02）：这段不保存进章节内容，只保留纯正文。
-      const textForSave = splitCreativeBasisNote(rawForSave).prose
+      // 深度改稿失败消息会把「中断前已生成的内容（如分析阶段的修改计划）」附在错误说明里，
+      // 这类内容不是章节正文；即使超过 50 字也不能保存，否则会把计划文字写进章节文件。
+      if (/以上是中断前已生成的内容/.test(content)) {
+        window.alert("这是中断失败的改稿记录，里面是分析/过程内容，不是章节正文，已取消保存。\n\n请点「重新生成」重跑改稿，成功后会提供确认写回入口。")
+        setChapterSaveStatus("未保存：这是中断的改稿记录，不是章节正文")
+        return
+      }
+      // 保存与独立重试审稿共用同一正文提取口径，避免标题/创作依据处理漂移。
+      const { prose: textForSave, rewriteExtracted } = extractGeneratedChapterProse(content)
       // 提取 AI 给出的章节名称（只认 # 第N章 标题 行,已剥离 <think> 思考块,
       // 不会把"章节人物书"等思考过程带进名称）。preserveLeadingChapterTitle 与
       // 标题提取保持一致:只要检测到了标题,就保留正文里的 # 第N章 标题 行。
@@ -413,7 +427,7 @@ export function ChatPanel() {
         setChapterSaveStatus("未保存：生成内容为空或只有章节标题")
         return
       }
-      const cleanedHasChapterTitle = /^#{1,6}\s*第\s*\d+\s*章/.test(cleanedContent.trim())
+      const cleanedHasChapterTitle = /^#{1,6}\s+\S/.test(cleanedContent.trim())
       const selectedChapterNumberRaw = await readSelectedChapterNumberForFile(selectedFile)
       // 优先用「章节写作」面板里用户显式填写的章号；只有没填时才回退到当前选中的章节文件。
       // 否则当 selectedFile 指向细纲/outline 或为空时，readSelectedChapterNumberForFile
@@ -531,6 +545,91 @@ export function ChatPanel() {
       setIsSavingChapter(false)
     }
   }, [project, selectedFile, t, composerChapterNumber])
+
+  const handleRetryChapterReview = useCallback(async (assistantMessage: DisplayMessage) => {
+    if (!project || reviewingMessageId) return
+    const reviewContent = extractGeneratedChapterProse(assistantMessage.content).prose.trim()
+    if (reviewContent.replace(/\s+/g, "").length < 50) {
+      setChapterSaveStatus("未开始审稿：当前消息没有足够的章节正文。")
+      return
+    }
+
+    const controller = new AbortController()
+    abortRef.current = controller
+    setReviewingMessageId(assistantMessage.id)
+    setChapterSaveStatus("正在重新审稿，正文保持不变。")
+    try {
+      const [{ reviewChapterWithStatus }, { formatReviewIssueSummary, saveIndependentReviewHistory }] = await Promise.all([
+        import("@/lib/novel/review-adapter"),
+        import("@/lib/novel/review-result-share"),
+      ])
+      const chapterNumber = detectGeneratedTargetChapterNumber(reviewContent) ?? undefined
+      const result = await reviewChapterWithStatus(
+        normalizePath(project.path),
+        reviewContent,
+        chapterNumber,
+        {
+          onThinking: (note) => {
+            if (note.includes("模型仍在思考") || note.includes("精简硬约束") || note.includes("正在审稿") || note.includes("连接中断") || note.includes("自动重试")) {
+              setChapterSaveStatus(note)
+            }
+          },
+        },
+        controller.signal,
+      )
+      const issueSummary = formatReviewIssueSummary(result.status === "completed" ? result.issues : [])
+      const blockingIssueCount = issueSummary.blockingIssueCount
+      const chapterQuality: import("@/lib/novel/chapter-quality").ChapterQualityStatus = {
+        initialReview: result.status,
+        finalReview: result.status,
+        initialReviewMode: result.status === "completed" && result.mode === "compact" ? "compact" : "full",
+        finalReviewMode: result.status === "completed" && result.mode === "compact" ? "compact" : "full",
+        requiresManualReview: result.status === "failed" || blockingIssueCount > 0,
+        polishCompleted: assistantMessage.chapterQuality?.polishCompleted,
+        chapterTitle: assistantMessage.chapterQuality?.chapterTitle,
+        ...(result.status === "failed"
+          ? {
+              initialReviewReason: `独立全文复核未完成：${result.reason}`,
+              finalReviewReason: `独立全文复核未完成：${result.reason}；未重跑原润色差异复核。`,
+            }
+          : {
+              initialReviewReason: "以本次独立全文复核更新初审状态。",
+              finalReviewReason: "以本次独立全文复核更新终审状态；未重跑原润色差异复核。",
+            }),
+        blockingIssueCount,
+        reviewIssues: result.status === "completed" ? result.issues : [],
+        reviewIssueSource: "independent",
+      }
+      useChatStore.getState().setMessages(
+        useChatStore.getState().messages.map((item) => item.id === assistantMessage.id ? { ...item, chapterQuality } : item),
+      )
+      let historySyncNote = ""
+      if (result.status === "completed") {
+        try {
+          const historySourcePath = chapterNumber
+            ? await findChapterFileByNumber(normalizePath(project.path), chapterNumber).catch(() => null)
+            : null
+          await saveIndependentReviewHistory({
+            projectPath: normalizePath(project.path),
+            chapterNumber,
+            sourcePath: historySourcePath ?? undefined,
+            results: result.issues,
+          })
+          historySyncNote = "；已同步审查中心"
+        } catch (error) {
+          historySyncNote = `；审查中心历史同步失败（${error instanceof Error ? error.message : String(error)}）`
+        }
+      }
+      setChapterSaveStatus(result.status === "completed"
+        ? `独立全文复核完成${result.mode === "compact" ? "（精简硬约束）" : ""}：${issueSummary.text}；已更新初审与终审状态，未重新生成正文，未重跑原润色差异复核${historySyncNote}。`
+        : `独立全文复核仍未完成：${result.reason}；未重跑原润色差异复核。`)
+    } catch (error) {
+      setChapterSaveStatus(`独立全文复核失败：${error instanceof Error ? error.message : String(error)}；未重跑原润色差异复核。`)
+    } finally {
+      setReviewingMessageId(null)
+      abortRef.current = null
+    }
+  }, [project, reviewingMessageId])
 
   // Auto-scroll to bottom when messages change or streaming content updates
   // But stop if user manually scrolled up
@@ -804,6 +903,8 @@ export function ChatPanel() {
         }
 
         if (chapterWorkflow === "deep-edit") {
+          // 清除上一次保存留下的「已更新第N章内容」，避免本次改稿失败时用户误以为已写回
+          setChapterSaveStatus("")
           // 透明化阶段：分析阶段 / 补丁阶段；每个阶段都有 start / token / reasoning / end / timeout / error / retry 实时回传，
           // 让用户不再面对"卡 20 分钟后失败"的黑盒。renderer 负责把思考块和正文统一渲染为流式内容。
           const deepEdit = await import("@/lib/novel/deep-chapter-edit")
@@ -861,7 +962,7 @@ export function ChatPanel() {
             }, controller.signal, {
               streamChat,
               onStage: (status) => {
-                if (status.event === "start" || status.event === "end" || status.event === "timeout" || status.event === "error" || status.event === "retry") {
+                if (status.event === "start" || status.event === "end" || status.event === "timeout" || status.event === "error" || status.event === "retry" || status.event === "progress") {
                   pushStageBanner(status)
                 }
                 if (status.event === "end") {
@@ -1106,6 +1207,7 @@ export function ChatPanel() {
         }
 
         if (!validatedEdits || !validatedEdits.ok) {
+          setChapterSaveStatus("改稿未完成，未写回任何章节")
           finalizeStream(validatedEdits ? validatedEdits.message : "未获取到修改结果。", validatedEdits?.usedDocuments ?? [])
           setStreaming(false)
           activeStreamSessionRef.current = null
@@ -1125,8 +1227,8 @@ export function ChatPanel() {
           const rewriteContent = validatedEdits.files[0]?.content ?? ""
           const rewriteChapterNumber = validatedEdits.files[0]?.chapterNumber
           const rewriteMessage = rewriteContent
-            ? `AI 判定需要整章重写而非局部修改。以下是重写后的第${rewriteChapterNumber ?? ""}章全文，请阅读确认后点击下方"保存为章节"按钮写入：\n\n${rewriteContent}`
-            : "AI 判定需要整章重写，但未返回有效重写内容。"
+            ? `第${rewriteChapterNumber ?? ""}章修改已完成，以下是修改后的完整正文，请阅读确认后点击下方"保存为章节"按钮写入（未自动写回，原章节未改动）：\n\n${rewriteContent}`
+            : "未返回有效的完整章节内容。"
           finalizeStream(rewriteMessage, validatedEdits.usedDocuments ?? [])
           setStreaming(false)
           activeStreamSessionRef.current = null
@@ -1221,40 +1323,62 @@ export function ChatPanel() {
         if (resolvedTarget.ok && !chapterPayloads.some((item) => !item.chapterPath)) {
           messageContextReport = { title: "本轮改章节材料", items: [] }
         }
+        // 2026-11-21 修复（草稿态"确认写回"无效）：
+        // 旧逻辑把"确认时重读的磁盘内容"与"生成时读到的原文"做严格比对，不一致就直接中止写回。
+        // 但草稿章节在用户查看确认弹窗期间，会被编辑器自动 flush 规范化（补 frontmatter、加缩进、
+        // 迁移到规范路径），必然造成假不一致——于是高亮正常、点了确认，正文却没被替换。
+        // 产品要求：无论原文是草稿还是正式章节，确认写回后都要覆盖原文。因此这里把基线差异
+        // 降级为"软提示"（仅记录、仍继续写回），并用覆盖前的磁盘真实内容做备份，保证可恢复。
+        const changedDuringConfirm: number[] = []
         for (const item of currentChapterContents) {
           const baseline = validateChapterWriteBaseline({
             chapterNumber: item.chapterNumber,
             expectedContent: item.originalContent,
             currentContent: item.currentContent,
           })
-          if (!baseline.ok) {
-            finalizeStream(baseline.message, [])
-            setStreaming(false)
-            activeStreamSessionRef.current = null
-            return
-          }
+          if (!baseline.ok) changedDuringConfirm.push(item.chapterNumber)
         }
 
-        for (const item of plannedWrites) {
+        const resolvedWritePaths = new Map<number, string>()
+        for (const item of currentChapterContents) {
           await backupChapterFile({
             projectPath: pp,
             chapterPath: item.chapterPath,
             chapterNumber: item.chapterNumber,
-            content: item.originalContent,
+            // 备份覆盖前磁盘上的真实内容（草稿可能已被编辑器规范化改动过），读不到时回退到生成时原文
+            content: item.currentContent || item.originalContent,
           })
-          await writeFile(item.chapterPath, item.modifiedContent)
+          // 按章号重新定位当前真实路径：草稿章节在确认期间可能被编辑器规范化迁移到新路径、
+          // 旧路径被删除。若仍写旧路径，改写内容就写到失效文件上，用户看到的正文不会变化。
+          const livePath = await findChapterFileByNumber(pp, item.chapterNumber).catch(() => null)
+          const targetPath = livePath ?? item.chapterPath
+          resolvedWritePaths.set(item.chapterNumber, targetPath)
+          await writeFile(targetPath, item.modifiedContent)
         }
 
         const tree = await listDirectory(pp)
         useWikiStore.getState().setFileTree(tree)
         useWikiStore.getState().bumpDataVersion()
-        if (chapterPayloads[0]?.chapterPath) {
-          useWikiStore.getState().setSelectedFile(chapterPayloads[0].chapterPath)
+        // 写回后通知预览面板从磁盘重载当前章节：若写回目标正是当前选中文件，
+        // setSelectedFile(同路径) 不会触发重载，编辑器内存滞留旧内容——用户看到的
+        // 就是旧文，且后续 flush/re-emit 还可能用旧内存覆盖新文件（用户实测）。
+        useWikiStore.getState().bumpChapterFileReload()
+        const firstTargetPath = chapterPayloads[0]
+          ? resolvedWritePaths.get(chapterPayloads[0].chapterNumber) ?? chapterPayloads[0].chapterPath
+          : null
+        if (firstTargetPath) {
+          useWikiStore.getState().setSelectedFile(firstTargetPath)
         }
+        const driftNote = changedDuringConfirm.length > 0
+          ? `（第${changedDuringConfirm.join("、")}章正文在确认期间有变化，已按改写内容覆盖，覆盖前内容已备份）`
+          : ""
         finalizeStream(
-          resolvedTarget.target.mode === "single"
-            ? `已完成第${resolvedTarget.target.chapterNumbers[0]}章修改，并已自动备份原内容。`
-            : `已完成 ${resolvedTarget.target.chapterNumbers.length} 个章节的批量修改，并已分别备份原内容。`,
+          buildChapterWriteSuccessMessage({
+            mode: resolvedTarget.target.mode,
+            chapterNumbers: resolvedTarget.target.chapterNumbers,
+            writes: plannedWrites,
+            driftNote,
+          }),
           validatedEdits?.usedDocuments ?? [],
         )
         setStreaming(false)
@@ -1271,6 +1395,7 @@ export function ChatPanel() {
         let accumulated = ""
         const completedStageTitles: string[] = []
         let latestCheckpoint: import("@/lib/novel/deep-chapter-generation").DeepChapterGenerationResumeCheckpoint | undefined
+        let previousAnalysisReport = { injected: false, detail: "未启动：尚未返回前情分析状态。" }
         const appendThinkingBlock = (content: string) => {
           if (!streamSessionGuardRef.current.isActive(sessionId)) return
           accumulated = deepStream.updateThinking(content)
@@ -1278,7 +1403,7 @@ export function ChatPanel() {
         }
 
         try {
-          await runDeepChapterGeneration(
+          const deepResult = await runDeepChapterGeneration(
             {
               projectPath: pp,
               userRequest: text,
@@ -1303,6 +1428,9 @@ export function ChatPanel() {
               onCheckpoint: (checkpoint) => {
                 latestCheckpoint = checkpoint
               },
+              onPreviousChaptersAnalysisStatus: (status) => {
+                previousAnalysisReport = status
+              },
               onContextReport: (contextResult) => {
                 const items: import("@/stores/chat-store").MessageContextReportItem[] = contextResult.items.map((item) => ({
                   title: item.title,
@@ -1312,9 +1440,9 @@ export function ChatPanel() {
                 }))
                 if (contextResult.taskGoalMissing) items.push({ title: "当前章节目标/章纲", status: "missing", chars: 0 })
                 items.push(
-                  { title: "前情分析", status: contextResult.prompt.includes("## 前情分析") ? "injected" : "not-injected", chars: 0, detail: contextResult.prompt.includes("## 前情分析") ? "已进入深度阶段 prompt" : "未获得前情分析" },
-                  { title: "拆文参考规则", status: contextResult.prompt.includes(dismantlingDirective) && Boolean(dismantlingDirective) ? "injected" : "not-injected", chars: contextResult.prompt.includes(dismantlingDirective) && dismantlingDirective ? dismantlingDirective.length : 0, detail: contextResult.prompt.includes(dismantlingDirective) && dismantlingDirective ? "已并入阶段 context prompt" : "未进入阶段 context prompt" },
-                  { title: "QM-QUAI 项目写作规则", status: deepCustomDeAiSkill ? "injected" : "not-injected", chars: deepCustomDeAiSkill.length, detail: deepCustomDeAiSkill ? "已传入生成器并并入正文阶段" : "未加载项目级 QM-QUAI 规则" },
+                  { title: "前情分析", status: previousAnalysisReport.injected ? "injected" : "not-injected", chars: 0, detail: previousAnalysisReport.detail },
+                  { title: "拆文参考规则", status: contextResult.prompt.includes(dismantlingDirective) && Boolean(dismantlingDirective) ? "injected" : "not-injected", chars: contextResult.prompt.includes(dismantlingDirective) && dismantlingDirective ? dismantlingDirective.length : 0, detail: contextResult.prompt.includes(dismantlingDirective) && dismantlingDirective ? "已并入阶段 context prompt" : "未启用：当前版本未加载拆文参考规则" },
+                  { title: "QM-QUAI 项目写作规则", status: deepCustomDeAiSkill ? "injected" : "not-injected", chars: deepCustomDeAiSkill.length, detail: deepCustomDeAiSkill ? "已传入生成器并并入正文阶段" : "未配置：项目级 QM-QUAI 规则文件未创建或为空" },
                   { title: "Human Writing 写作风格规则", status: "style", chars: deepQmQuaiPrompt.length - deepCustomDeAiSkill.length, detail: "深度章节正文阶段的常驻写作规则；项目规则独立列示" },
                 )
                 messageContextReport = { title: "本轮深度写章节材料", items, humanWritingEnabled: true, promptChars: contextResult.prompt.length }
@@ -1324,7 +1452,7 @@ export function ChatPanel() {
             controller.signal,
           )
           streamSessionGuardRef.current.finish(sessionId, () => {
-            finalizeStream(accumulated, [], messageContextReport)
+            finalizeStream(accumulated, [], messageContextReport, deepResult.qualityStatus)
             activeStreamSessionRef.current = null
           })
         } catch (err) {
@@ -1961,14 +2089,16 @@ export function ChatPanel() {
     const active = useChatStore.getState().getActiveMessages()
     const persistedResume = extractContinueUnfinishedDeepChapterContext(assistantMessage.content)
     const visibleAssistantContent = stripContinueUnfinishedDeepChapterContext(assistantMessage.content)
-    const originalRequest =
-      persistedResume?.originalRequest ||
-      findPreviousUserRequest(active, assistantMessage.id)
+    const originalRequest = [
+      persistedResume?.checkpoint?.originalRequest,
+      persistedResume?.originalRequest,
+      findPreviousUserRequest(active, assistantMessage.id),
+    ].find((request) => Boolean(request?.trim()) && request?.trim() !== "继续未完成")
     const resumeContext = persistedResume?.resumeContext || visibleAssistantContent
     const rootResumeContext = persistedResume?.rootResumeContext || resumeContext
     const prompt = buildContinueUnfinishedDeepChapterPrompt({
       originalRequest,
-      persistedOriginalRequest: persistedResume?.originalRequest,
+      persistedOriginalRequest: originalRequest,
       failedAssistantContent: visibleAssistantContent,
       resumeContext,
       rootResumeContext,
@@ -1983,25 +2113,31 @@ export function ChatPanel() {
     abortRef.current = controller
 
     const deepStream = createDeepThinkingStreamRenderer()
-    let accumulated = deepStream.updateThinking("## 继续未完成\n正在基于上一轮已完成阶段继续生成，避免从头重新思考。")
+    let accumulated = deepStream.updateThinking(`## 继续未完成\n${getContinueUnfinishedDeepChapterNotice(assistantMessage.content)}`)
     let messageContextReport: import("@/stores/chat-store").MessageContextReport | undefined
     const completedStageTitles: string[] = []
     let resumeThinking = ""
     let latestCheckpoint = persistedResume?.checkpoint
+    let previousAnalysisReport = { injected: false, detail: "未启动：恢复生成沿用已有上下文。" }
     setStreamingContent(accumulated)
 
     try {
       const novelConfig = useWikiStore.getState().novelConfig
       const writingConfig = resolveNovelModel(llmConfig, novelConfig, "writing")
+      if (!originalRequest?.trim()) throw new Error("未找到原始章节需求，已停止恢复。请重新提供章节要求；现有产物没有写回章节。")
+      accumulated = deepStream.updateThinking(`## 继续未完成\n${getContinueUnfinishedDeepChapterNotice(assistantMessage.content)}\n本轮写作模型：${writingConfig.model}`)
+      setStreamingContent(accumulated)
 
-      if (project && originalRequest?.trim() && persistedResume?.checkpoint) {
+      if (project && originalRequest?.trim()) {
         const pp = normalizePath(project.path)
         const resumeRoute = routeTask(originalRequest)
+        const restoredCheckpoint = resolveDeepChapterResumeCheckpoint(assistantMessage.content, originalRequest, resumeRoute?.chapterNumber)
+        latestCheckpoint = restoredCheckpoint
         const goldenResume = detectGoldenThreeChapterRequest(originalRequest, resumeRoute?.chapterNumber)
         const dismantlingDirective = await loadEnabledDismantlingDirective(pp).catch(() => "")
         const { runDeepChapterGeneration } = await import("@/lib/novel/deep-chapter-generation")
 
-        await runDeepChapterGeneration(
+        const deepResult = await runDeepChapterGeneration(
           {
             projectPath: pp,
             userRequest: originalRequest,
@@ -2009,7 +2145,7 @@ export function ChatPanel() {
             goldenThreeChapter: goldenResume?.enabled ? goldenResume : undefined,
             dismantlingReferenceDirective: dismantlingDirective,
             llmConfig,
-            resumeCheckpoint: persistedResume.checkpoint,
+            resumeCheckpoint: restoredCheckpoint,
           },
           {
             onThinking: (content) => {
@@ -2031,6 +2167,9 @@ export function ChatPanel() {
             onCheckpoint: (checkpoint) => {
               latestCheckpoint = checkpoint
             },
+            onPreviousChaptersAnalysisStatus: (status) => {
+              previousAnalysisReport = status
+            },
             onContextReport: (contextResult) => {
               messageContextReport = {
                 title: "本轮继续未完成材料",
@@ -2038,10 +2177,10 @@ export function ChatPanel() {
                 items: [
                   ...contextResult.items.map((item) => ({ title: item.title, status: item.status, chars: item.chars })),
                   ...(contextResult.taskGoalMissing ? [{ title: "当前章节目标/章纲", status: "missing" as const, chars: 0 }] : []),
-                  ...(!contextResult.prompt.includes("## 前情分析") ? [{ title: "前情分析", status: "not-injected" as const, chars: 0 }] : []),
-                  ...(!contextResult.prompt.includes("拆文") ? [{ title: "拆文参考规则", status: "not-injected" as const, chars: 0 }] : []),
+                  { title: "前情分析", status: previousAnalysisReport.injected ? "injected" : "not-injected", chars: 0, detail: previousAnalysisReport.detail },
+                  ...(!contextResult.prompt.includes("拆文") ? [{ title: "拆文参考规则", status: "not-injected" as const, chars: 0, detail: "未启用：恢复流程未加载拆文参考规则" }] : []),
                   { title: "Human Writing 写作风格规则", status: "style", chars: 0, detail: "深度章节正文 prompt 内置常驻 Human Writing 规则" },
-                  { title: "QM-QUAI 项目写作规则", status: "not-injected", chars: 0, detail: "恢复调用未加载项目级规则" },
+                  { title: "QM-QUAI 项目写作规则", status: "not-injected", chars: 0, detail: "未配置：恢复流程未加载项目级 QM-QUAI 规则" },
                 ],
                 promptChars: contextResult.prompt.length,
               }
@@ -2053,107 +2192,26 @@ export function ChatPanel() {
 
         if (!streamSessionGuardRef.current.isActive(sessionId)) return
         streamSessionGuardRef.current.finish(sessionId, () => {
-          finalizeStream(accumulated || "继续未完成失败：模型没有返回内容。", [], messageContextReport)
+          finalizeStream(accumulated || "继续未完成失败：模型没有返回内容。", [], messageContextReport, deepResult.qualityStatus)
           activeStreamSessionRef.current = null
           abortRef.current = null
         })
         return
       }
 
-      let continuationSystemPrompt = [
-        "你是专业小说写作助手。用户正在继续一次已中断的深度章节生成，请严格基于已有思考和阶段内容往后完成，不要从头重跑已完成阶段。",
+      const continuationSystemPrompt = [
+        "你是专业小说写作助手。请基于原始章节需求与已确认产物继续。未完成思考只作参考，不能当作已完成阶段或正文。",
         "如果上方恢复上下文里没有正文草稿，就从正文生成阶段继续；如果已经有正文草稿，就继续审查、返修、简单审查、去AI味或补全正文。",
         "不要把“继续未完成”当作原始章节需求；原始章节需求必须以恢复上下文中的原始用户请求为准。",
       ].join("\n")
-      const resumeReportItems: import("@/stores/chat-store").MessageContextReportItem[] = []
-      let resumePromptChars = continuationSystemPrompt.length + prompt.length
-
-        if (project && originalRequest?.trim()) {
-          try {
-          const pp = normalizePath(project.path)
-          const resumeRoute = routeTask(originalRequest)
-          const goldenResume = detectGoldenThreeChapterRequest(originalRequest, resumeRoute?.chapterNumber)
-          const taskDirective = resumeRoute ? buildTaskDirective(resumeRoute) : ""
-          const goldenDirective = buildGoldenThreeChapterDirective(goldenResume)
-          const { buildContextPack, contextPackToPromptWithReport } = await import("@/lib/novel/context-engine")
-            const contextPack = await buildContextPack(pp, originalRequest, resumeRoute?.chapterNumber).catch(() => {
-              return ({
-             task: originalRequest,
-             chapterGoal: "",
-             outline: "",
-             recentSummaries: [],
-             previousChapterEnding: "",
-             characterStates: "",
-             soulDoc: "",
-              characterAuras: "",
-              cognitionStates: "",
-              foreshadowingStates: "",
-              timeline: "",
-              terminologyGuard: "",
-              relatedSettings: "",
-               canonRules: "",
-              characterBios: "",
-              writingStyle: "",
-              searchResults: "",
-              graphSearchResults: "",
-              mustDo: "",
-              mustAvoid: "",
-              nextChapterAdvice: "",
-              revisionDirectives: "",
-             })
-           })
-            const budget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : undefined
-            const dismantlingDirective = await loadEnabledDismantlingDirective(pp).catch(() => "")
-            const contextResult = contextPackToPromptWithReport(contextPack, budget)
-            const goalIndex = contextResult.items.findIndex((item) => item.title === "当前章节目标")
-            if (contextPack.outline.trim() && goalIndex >= 0 && contextResult.items[goalIndex]?.status === "not-injected") {
-              contextResult.items[goalIndex] = { ...contextResult.items[goalIndex], status: "injected", chars: contextPack.outline.length }
-            } else if (contextPack.outline.trim() && goalIndex < 0) {
-              contextResult.items.push({ title: "大纲要求", status: "injected", chars: contextPack.outline.length })
-            }
-             const customDeAiSkill = await loadCustomDeAiSkill(pp).catch(() => "")
-             const actualQmPrompt = buildQmQuaiSystemPrompt(customDeAiSkill || undefined)
-              resumeReportItems.push(...contextResult.items.map((item) => ({
-                title: item.title,
-                status: item.status,
-                chars: item.chars,
-                detail: item.status === "not-injected" ? "上下文预算不足，未进入恢复 prompt" : undefined,
-              })))
-              if (contextResult.taskGoalMissing) resumeReportItems.push({ title: "当前章节目标/章纲", status: "missing", chars: 0 })
-              resumeReportItems.push(
-                { title: "Human Writing 写作风格规则", status: "style", chars: 0, detail: "恢复 system prompt 包含常驻 Human Writing 规则" },
-                { title: "QM-QUAI 项目写作规则", status: actualQmPrompt ? "injected" : "not-injected", chars: actualQmPrompt.length, detail: actualQmPrompt ? "恢复 system prompt 中注入项目规则" : "本轮未加载项目级 QM-QUAI 规则" },
-                { title: "拆文参考规则", status: dismantlingDirective ? "injected" : "not-injected", chars: dismantlingDirective.length, detail: dismantlingDirective ? "恢复 system prompt 中注入" : "本轮未加载拆文参考规则" },
-              )
-              messageContextReport = {
-                title: "本轮继续未完成材料",
-                humanWritingEnabled: true,
-                items: resumeReportItems,
-                promptChars: contextResult.prompt.length + actualQmPrompt.length + dismantlingDirective.length + taskDirective.length + goldenDirective.length + continuationSystemPrompt.length + prompt.length,
-            }
-            continuationSystemPrompt = [
-             continuationSystemPrompt,
-             "",
-            "## QM-QUAI 技能",
-              actualQmPrompt,
-            "",
-            taskDirective,
-            goldenDirective,
-             "",
-             "## 原始深度章节上下文包",
-              contextResult.prompt,
-             dismantlingDirective,
-            ].filter(Boolean).join("\n")
-            resumePromptChars = continuationSystemPrompt.length
-          } catch (err) {
-            console.warn("构建继续未完成上下文包失败:", err)
-            resumeReportItems.push({ title: "恢复上下文包", status: "failed", chars: 0, detail: err instanceof Error ? err.message : String(err) })
-        }
+      messageContextReport = {
+        title: "本轮继续未完成材料",
+        humanWritingEnabled: false,
+        items: [{ title: "小说上下文包", status: "not-injected", chars: 0, detail: "未打开项目，兼容恢复仅使用原始请求与已保留参考内容" }],
+        promptChars: continuationSystemPrompt.length + prompt.length,
       }
-
-      let streamError: Error | null = null
-
-      await streamChat(
+      const { generateCompleteText } = await import("@/lib/complete-text")
+      const result = await generateCompleteText(
         writingConfig,
         [
           {
@@ -2163,37 +2221,35 @@ export function ChatPanel() {
           { role: "user", content: prompt },
         ],
         {
-          onToken: (token) => {
+          signal: controller.signal,
+          maxOutputTokens: resolveChapterLengthSpec(novelConfig.chapterTargetChars).maxOutputTokens,
+          requestOverrides: { reasoning: writingConfig.reasoning ?? { mode: "auto" } },
+          onUpdate: (partial) => {
             if (!streamSessionGuardRef.current.isActive(sessionId)) return
-            accumulated = deepStream.appendFinal(token)
+            accumulated = deepStream.updateThinking(`## 继续未完成·正文恢复\n${partial}`)
             setStreamingContent(accumulated)
           },
           onReasoningToken: (token) => {
             if (!streamSessionGuardRef.current.isActive(sessionId)) return
             resumeThinking += token
             accumulated = deepStream.updateThinking(
-              `## 继续未完成\n正在基于上一轮已完成阶段继续生成，避免从头重新思考。\n\n${resumeThinking}`,
+              `## 继续未完成\n本轮写作模型：${writingConfig.model}。未完成思考只作参考，不会当作正文。\n\n${resumeThinking}`,
             )
             setStreamingContent(accumulated)
           },
-          onDone: () => {},
-          onError: (err) => {
-            streamError = err
+          onRetry: (detail) => {
+            if (!streamSessionGuardRef.current.isActive(sessionId)) return
+            resumeThinking = ""
+            accumulated = deepStream.updateThinking(`## 继续未完成\n${detail}`)
+            setStreamingContent(accumulated)
           },
         },
-        controller.signal,
-        { reasoning: resolveUserVisibleReasoning(writingConfig.reasoning) },
+        streamChat,
       )
 
-      messageContextReport ??= {
-        title: "本轮继续未完成材料",
-        humanWritingEnabled: true,
-        items: resumeReportItems.length ? resumeReportItems : [{ title: "小说上下文包", status: "not-injected", chars: 0, detail: "本轮没有构建恢复上下文" }],
-          promptChars: resumePromptChars + prompt.length,
-      }
-
       if (!streamSessionGuardRef.current.isActive(sessionId)) return
-      if (streamError) throw streamError
+      deepStream.updateThinking("## 继续未完成·正文恢复\n分段恢复已完成，正文见下方。")
+      accumulated = deepStream.appendFinal(result.text)
 
       streamSessionGuardRef.current.finish(sessionId, () => {
         finalizeStream(accumulated || "继续未完成失败：模型没有返回内容。", [], messageContextReport)
@@ -2203,7 +2259,9 @@ export function ChatPanel() {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       streamSessionGuardRef.current.finish(sessionId, () => {
-        const stageSummary = formatDeepChapterFailureSummary(completedStageTitles)
+        const stageSummary = completedStageTitles.length === 0 && latestCheckpoint
+          ? "已保留可恢复的阶段快照，本轮尚无新的完整阶段产物。"
+          : formatDeepChapterFailureSummary(completedStageTitles)
         const visibleFailure = `${accumulated ? `${accumulated}\n\n` : ""}${stageSummary}\n\n出错：继续未完成失败：${message}`
         const inheritedResumeContext = [
           rootResumeContext,
@@ -2232,7 +2290,7 @@ export function ChatPanel() {
         abortRef.current = null
       }
     }
-  }, [isStreaming, createConversation, addMessage, setStreaming, setStreamingContent, llmConfig, finalizeStream])
+  }, [isStreaming, createConversation, addMessage, setStreaming, setStreamingContent, llmConfig, project, finalizeStream])
 
   const handleWriteToWiki = useCallback(async () => {
     if (!project) return
@@ -2286,6 +2344,8 @@ export function ChatPanel() {
                       novelMode={novelMode}
                       projectPath={project?.path ?? null}
                       onSaveAsChapter={handleSaveAsChapter}
+                      onRetryReview={isLastAssistant && msg.chapterQuality ? () => handleRetryChapterReview(msg) : undefined}
+                      isReviewing={reviewingMessageId === msg.id}
                       onContinueNextChapter={isLastAssistant ? handleContinueNextChapter : undefined}
                       onContinueUnfinished={isLastAssistant ? () => handleContinueUnfinished(msg) : undefined}
                       saveStatus={chapterSaveStatus}

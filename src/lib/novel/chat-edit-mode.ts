@@ -13,6 +13,41 @@ export function isChatEditRequest(userRequest: string): boolean {
   return /修改|润色|重写|改写|优化/.test(compact)
 }
 
+/**
+ * 确认写回成功后的聊天消息。
+ *
+ * 用户实测教训：此前成功消息只有一句「已完成第N章修改，并已自动备份原内容」，
+ * 对话框里不留修改后的正文——用户事后点「保存到章节库」报「生成内容为空」，
+ * 误以为整轮白跑。现在把修改后的完整正文附在消息里：
+ * - 对话框保留结果，可回看；
+ * - 「保存到章节库」有内容可存，支持再次写入。
+ *
+ * single 模式附正文（剥 frontmatter、无标题时补 `# 第N章`，保证保存时能按标题截取）；
+ * batch 模式多章混在一条消息里会被「按第一个章节标题截取」误伤，保持只报状态。
+ */
+export function buildChapterWriteSuccessMessage(input: {
+  mode: "single" | "batch"
+  chapterNumbers: number[]
+  writes: { chapterNumber: number; modifiedContent: string }[]
+  driftNote?: string
+}): string {
+  const drift = input.driftNote ?? ""
+  const base = input.mode === "single"
+    ? `已完成第${input.chapterNumbers[0]}章修改，并已自动备份原内容。${drift}`
+    : `已完成 ${input.chapterNumbers.length} 个章节的批量修改，并已分别备份原内容。${drift}`
+  if (input.mode !== "single") return base
+
+  const written = input.writes.find((item) => item.chapterNumber === input.chapterNumbers[0])
+  if (!written) return base
+  const body = written.modifiedContent
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+    .trim()
+  if (!body) return base
+  const hasTitle = /^#\s+.+$/m.test(body.split("\n").slice(0, 3).join("\n"))
+  const prose = hasTitle ? body : `# 第${input.chapterNumbers[0]}章\n\n${body}`
+  return `${base}\n\n以下是修改后的完整正文（已写入章节文件，如需覆盖保存可再点「保存到章节库」）：\n\n${prose}`
+}
+
 export function resolveChatEditTarget(input: {
   userRequest: string
   selectedChapterNumber: number | null
@@ -20,23 +55,38 @@ export function resolveChatEditTarget(input: {
   const compact = input.userRequest.replace(/\s+/g, "")
   const selected = input.selectedChapterNumber
 
-  const explicitChapterMatch = compact.match(/第(\d+)章/)
-  if (explicitChapterMatch?.[1]) {
-    const chapterNumber = Number.parseInt(explicitChapterMatch[1], 10)
-    return {
-      ok: true,
-      target: {
-        chapterNumbers: [chapterNumber],
-        mode: "single",
-      },
+  // 章号有两种角色：真正要改的「目标」与仅作依据/声明不动的「引用」。
+  // 用户实测：请求里写「第1章（final）不动仅作依据，仅改第2章」，旧逻辑只看第一个章号
+  // 就锁到第1章，导致补丁（【第2章】）与目标不匹配、报「没有命中本次待修改章节」。
+  // 判定同时看章号前的引导词与章号后的说明，取第一个真正的「目标」章号；没有则回退选中章。
+  const referenceBefore = /(?:以|依据|参考|对照|根据|拿|用|基于|参照)$/
+  const referenceAfter = /^(?:（[^）]*）)?(?:不动|不改|不修改|不变|为准|仅作|作为|依据|参考|对照|final|定稿|仅作依据)/i
+  const targetBefore = /(?:修改|改|润色|重写|改写|优化|写|处理)$/
+  const targetAfter = /^(?:的?内容)?(?:需要|也|都|要|需|得|得要)?(?:修改|改|润色|重写|改写|优化|处理|写)/
+
+  const mentionPattern = /第(\d+)章|第([一二三四五六七八九十]+)章/g
+  const chineseNumbers: Record<string, number> = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+  let targetChapterNumber: number | null = null
+  for (const mention of compact.matchAll(mentionPattern)) {
+    const start = mention.index ?? 0
+    const before = compact.slice(Math.max(0, start - 6), start)
+    const tail = compact.slice(start + mention[0].length)
+    // 引用优先：前面是「以/依据/参考」或后面是「不动/依据/final」→ 跳过
+    if (referenceBefore.test(before) || referenceAfter.test(tail)) continue
+    // 目标：前面是修改动词，或后面是「要改/需要修改/内容也要改」
+    if (!targetBefore.test(before) && !targetAfter.test(tail)) continue
+    const raw = mention[1] ?? mention[2] ?? ""
+    const num = mention[1] ? Number.parseInt(raw, 10) : chineseNumbers[raw]
+    if (num && Number.isFinite(num) && num > 0) {
+      targetChapterNumber = num
+      break
     }
   }
-
-  if (/第?一章/.test(compact)) {
+  if (targetChapterNumber !== null) {
     return {
       ok: true,
       target: {
-        chapterNumbers: [1],
+        chapterNumbers: [targetChapterNumber],
         mode: "single",
       },
     }

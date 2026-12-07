@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useCallback, useRef, useMemo, useState, useLayoutEffect } from "react"
+﻿import { Suspense, lazy, useEffect, useCallback, useRef, useMemo, useState, useLayoutEffect } from "react"
 import { useTranslation } from "react-i18next"
 import { Check, MoreHorizontal, Save, X } from "lucide-react"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -167,6 +167,7 @@ export function PreviewPanel() {
   const pendingEditorHighlight = useWikiStore((s) => s.pendingEditorHighlight)
   const setPendingEditorHighlight = useWikiStore((s) => s.setPendingEditorHighlight)
   const bumpDataVersion = useWikiStore((s) => s.bumpDataVersion)
+  const chapterFileReloadTick = useWikiStore((s) => s.chapterFileReloadTick)
   const finalChapterSave = useWikiStore((s) => s.finalChapterSave)
   const setFinalChapterSave = useWikiStore((s) => s.setFinalChapterSave)
   const outlineTasks = useOutlineGenerationStore((s) => s.tasks)
@@ -348,6 +349,27 @@ export function PreviewPanel() {
       cancelled = true
     }
   }, [selectedFile, setFileContent, flushChapterBeforeLeave])
+  // 外部流程（深度改写确认写回）更新章节文件后，从磁盘重载当前选中章节。
+  // 写回目标若正是当前选中文件，setSelectedFile(同路径) 不会触发上面的加载 effect，
+  // 编辑器会滞留旧内容——用户看到旧文，旧内存还可能经 flush/re-emit 覆盖新文件。
+  useEffect(() => {
+    if (chapterFileReloadTick === 0) return
+    const path = useWikiStore.getState().selectedFile
+    if (!path || !isChapterPath(path)) return
+    let cancelled = false
+    readFile(path)
+      .then((content) => {
+        if (cancelled) return
+        if (useWikiStore.getState().selectedFile !== path) return
+        lastLoadedRef.current = content
+        fileContentRef.current = content
+        setFileContent(content)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [chapterFileReloadTick, setFileContent])
 
   useEffect(() => {
     return () => {
@@ -805,7 +827,7 @@ export function PreviewPanel() {
             await new Promise((resolve) => setTimeout(resolve, 100))
           }
           const { ingestChapter } = await import("@/lib/novel/chapter-ingest")
-          const result = await ingestChapter(project.path, targetPath)
+          const result = await ingestChapter(project.path, targetPath, { onStatus: setSaveStatus })
           if (result.snapshot) {
             updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
             console.log("[handleSaveAsFinal:diagnose] ingested", {
@@ -873,7 +895,7 @@ export function PreviewPanel() {
     setSaveStatus("")
     try {
       const { ingestChapter } = await import("@/lib/novel/chapter-ingest")
-      const result = await ingestChapter(projectPath, filePath)
+      const result = await ingestChapter(projectPath, filePath, { onStatus: setSaveStatus })
       if (result.snapshot) {
         updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
       } else if (result.failReason === "invalid_chapter_number") {
@@ -985,10 +1007,19 @@ export function PreviewPanel() {
     const llmConfig = useWikiStore.getState().llmConfig
     const actionFile = selectedFileRef.current
     const actionLabel = action === "polish" ? "AI润色" : "去AI味"
-    setSaveStatus(`${actionLabel}处理中...`)
+    // 状态栏带模型名（2026-11-10 用户反馈：不知道润色调的是哪个模型）
+    setSaveStatus(`${actionLabel}处理中…（模型：${llmConfig.model || "未命名"}）`)
 
     const { loadCustomDeAiSkill } = await import("@/lib/novel/de-ai-adapter")
     const customDeAiSkill = await loadCustomDeAiSkill(project?.path)
+
+    // 选区级轻量任务（一两段文字）：加 120 秒超时 + 关闭思考。llm-client 的兜底
+    // 超时是 30 分钟，通道挂起时两句话的润色也会干等十几分钟（2026-11-10 实测）；
+    // 思考模型对短文本改写同样可能长时间推理（DeepSeek-V4.1 实测），明确关闭。
+    const SELECTION_ACTION_TIMEOUT_MS = 120_000
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), SELECTION_ACTION_TIMEOUT_MS)
+    const timeoutMessage = `${actionLabel}超时：${Math.round(SELECTION_ACTION_TIMEOUT_MS / 1000)} 秒未返回结果，已自动取消。请重试，或在设置中更换更快的模型。`
 
     let result = ""
     try {
@@ -1002,6 +1033,7 @@ export function PreviewPanel() {
             result += token
           },
           onDone: () => {
+            clearTimeout(timeoutId)
             if (selectedFileRef.current !== actionFile) return
             setSelectionTransformAction(action)
             setSelectionTransformSelection(selection)
@@ -1011,14 +1043,22 @@ export function PreviewPanel() {
             setSaveStatus("")
           },
           onError: (error) => {
+            clearTimeout(timeoutId)
             if (selectedFileRef.current !== actionFile) return
             console.error(`${actionLabel}失败:`, error)
-            setSaveStatus(`${actionLabel}失败：${error.message}`)
+            setSaveStatus(controller.signal.aborted ? timeoutMessage : `${actionLabel}失败：${error.message}`)
           },
         },
+        controller.signal,
+        { reasoning: { mode: "off" } },
       )
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      clearTimeout(timeoutId)
+      const message = controller.signal.aborted
+        ? timeoutMessage
+        : err instanceof Error
+          ? err.message
+          : String(err)
       if (selectedFileRef.current !== actionFile) return
       console.error(`${actionLabel}失败:`, err)
       setSaveStatus(`${actionLabel}失败：${message}`)

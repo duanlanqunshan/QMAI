@@ -23,6 +23,17 @@ function requestBody(config: LlmConfig): Record<string, unknown> {
 }
 
 describe("llm provider reasoning options", () => {
+  it("MiniMax 原生 high 思考默认额度为正文保留空间，而不是只多留一个 token", () => {
+    const body = requestBody(customConfig({
+      provider: "minimax",
+      model: "MiniMax-M3.1-Flash",
+      reasoning: { mode: "high" },
+    }))
+
+    expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 8192 })
+    expect(body.max_tokens).toBe(12288)
+  })
+
   it("sends reasoning_effort for explicit custom OpenAI-compatible reasoning mode", () => {
     const body = requestBody(customConfig({ reasoning: { mode: "high" } }))
 
@@ -77,6 +88,18 @@ describe("llm provider reasoning options", () => {
     }))
 
     expect(body.thinking).toEqual({ type: "disabled" })
+  })
+
+  it("NIM GLM-5.3-Flash 使用原生 low 档位，保留思考及显式生成额度", () => {
+    const body = getProviderConfig(customConfig({
+      model: "z-ai/glm-5.3-flash",
+      customEndpoint: "https://integrate.api.nvidia.com/v1",
+      reasoning: { mode: "low" },
+    })).buildBody([{ role: "user", content: "分类给定资料。" }], { max_tokens: 32768 }) as Record<string, unknown>
+
+    expect(body.reasoning_effort).toBe("low")
+    expect(body).not.toHaveProperty("thinking")
+    expect(body.max_tokens).toBe(32768)
   })
 
   it.each<ReasoningMode>(["max", "custom"])("maps Responses API %s reasoning to high effort", (mode) => {

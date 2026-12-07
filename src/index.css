@@ -84,6 +84,8 @@
 }
 
 .dark {
+    /* 原生控件（下拉弹层/滚动条）跟随暗色渲染，修复暗色主题下 select 弹出列表白底浅字不可读 */
+    color-scheme: dark;
     --background: oklch(0.145 0 0);
     --foreground: oklch(0.985 0 0);
     --card: oklch(0.205 0 0);
@@ -119,6 +121,7 @@
 
 /* 深蓝护眼主题 */
 .deep-blue {
+    color-scheme: dark;
     --background: oklch(0.18 0.05 240);
     --foreground: oklch(0.95 0.02 230);
     --card: oklch(0.22 0.06 238);

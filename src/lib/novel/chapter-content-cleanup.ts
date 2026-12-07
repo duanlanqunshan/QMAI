@@ -6,6 +6,24 @@ function stripThinkingBlocks(content: string): string {
     .replace(/<\/think(?:ing)?>/gi, "")
 }
 
+/** 剥掉模型误把“标题命名规则”写进正文的首行元说明。 */
+export function stripTitleRuleNoteFromContent(content: string): string {
+  const normalized = content.replace(/\r\n?/g, "\n")
+  const lines = normalized.split("\n")
+  let index = 0
+  while (index < lines.length && !lines[index].trim()) index += 1
+  const first = lines[index]?.trim() ?? ""
+  if (
+    /^第\s*\d+\s*章\s*[（(][^)）]*[)）]\s*$/.test(first)
+    && /(正文标题|标题严格|不另拟名|章号来源|命名依据|章纲仅有|标题规则|重复章号)/.test(first)
+  ) {
+    index += 1
+    while (index < lines.length && !lines[index].trim()) index += 1
+    return lines.slice(index).join("\n")
+  }
+  return normalized
+}
+
 function stripLeadingMeta(
   lines: string[],
   options: { preserveLeadingChapterTitle?: boolean } = {},
@@ -58,7 +76,7 @@ export function cleanGeneratedChapterContentForSave(
   content: string,
   options: { preserveLeadingChapterTitle?: boolean } = {},
 ): string {
-  const withoutThinking = stripThinkingBlocks(content).replace(/\r\n?/g, "\n")
+  const withoutThinking = stripTitleRuleNoteFromContent(stripThinkingBlocks(content).replace(/\r\n?/g, "\n"))
   const withoutCitations = stripCitationSyntax(withoutThinking)
   const lines = stripTrailingAssistantOffer(
     stripLeadingMeta(withoutCitations.split("\n"), options),

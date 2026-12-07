@@ -433,6 +433,26 @@ export function NovelSection({ draft, setDraft }: Props) {
 
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5">
+                <Label>{t("novel.settings.deepTwoSegmentMode")}</Label>
+                {settingTooltip("deepTwoSegmentModeHint")}
+              </div>
+              <button
+                type="button"
+                onClick={() => updateNovelConfig({ deepTwoSegmentMode: !draft.novelConfig.deepTwoSegmentMode })}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                  draft.novelConfig.deepTwoSegmentMode ? "bg-primary" : "bg-input"
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-background shadow-lg ring-0 transition-transform ${
+                    draft.novelConfig.deepTwoSegmentMode ? "translate-x-5" : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5">
                 <Label>{t("novel.settings.autoIngestOnSave")}</Label>
                 {settingTooltip("autoIngestOnSaveHint")}
               </div>

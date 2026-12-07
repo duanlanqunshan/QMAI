@@ -979,6 +979,8 @@
       "contextTokenBudgetHelp": "限制一次小说写作或资料提取时可注入的上下文 Token 数量，避免提示词过长。设置为 0 时不做额外限制。",
       "chapterTargetChars": "单章目标字数",
       "chapterTargetCharsHint": "控制 AI 生成单章正文的目标字数（按去除空白后的字符数计）。章节生成、扩写补足和“继续生成下一章”的提示词都会按这个目标推算，默认 3000 字。",
+      "deepTwoSegmentMode": "两段式生成（实验）",
+      "deepTwoSegmentModeHint": "开启后深度写作按任务书的【分段规划】把本章拆成前后两段分别生成，每段开启 low 思考以提升连贯性；默认关闭（整章一次生成、思考关闭）。无论开关状态，通道断流都会自动从断点续写补全。",
       "autoIngestOnSave": "保存正式章节时自动提取记忆",
       "autoIngestOnSaveHint": "开启后，章节保存为正式章节时会自动从正文中提取人物、地点、事件、关系和设定，写入小说记忆库，方便后续检索和续写。",
       "reviewBeforeSave": "保存前自动审稿",
@@ -1374,29 +1376,30 @@
       "writingStyle": "## 写作风格",
       "searchResults": "## 相关搜索结果",
       "graphSearchResults": "## 图谱关联节点",
+      "keyTerms": "## 关键名词表",
       "foreshadowing": {
         "repeatedUnresolved": "以下伏笔近期反复出现，但尚未明显推进，需注意是否在本章继续铺设或回收：{{names}}"
       },
       "mustDo": {
         "title": "## 本章必须完成",
-        "previousChapterEnding": "- 优先承接上一章结尾：{{value}}",
-        "foreshadowing": "- 注意推进或回应相关伏笔：{{value}}"
+        "previousChapterEnding": "- 优先承接上一章结尾（摘录）：{{value}}",
+        "foreshadowing": "- 注意推进或回应相关伏笔（摘录）：{{value}}"
       },
       "mustAvoid": {
         "title": "## 本章避免违背",
-        "canonRules": "- 不要违背既有设定：{{value}}",
-        "timeline": "- 不要写乱当前时间线：{{value}}",
-        "characterStates": "- 不要写错当前人物状态：{{value}}",
-        "characterBios": "- 不要违背人物小传锁定的硬属性：{{value}}"
+        "canonRules": "- 不要违背既有设定（要点摘录，全文见「禁止违背」区）：{{value}}",
+        "timeline": "- 不要写乱当前时间线（要点摘录，全文见「时间线」区）：{{value}}",
+        "characterStates": "- 不要写错当前人物状态（要点摘录，全文见「当前人物状态」区）：{{value}}",
+        "characterBios": "- 不要违背人物小传锁定的硬属性（要点摘录，全文见「人物小传」区）：{{value}}"
       },
       "nextChapterAdvice": {
         "title": "## 下一章推进建议",
-        "previousChapterEnding": "- 优先延续上一章结尾带出的悬念或动作：{{value}}",
-        "chapterGoal": "- 本章核心推进应围绕：{{value}}",
-        "foreshadowing": "- 结合近期伏笔决定是否继续铺设、推进或回收：{{value}}",
-        "timeline": "- 保持时间线连续：{{value}}",
-        "searchResults": "- 参考记忆库相关命中补足场景细节：{{value}}",
-        "recentSummaries": "- 注意承接最近剧情：{{value}}"
+        "previousChapterEnding": "- 优先延续上一章结尾带出的悬念或动作（摘录）：{{value}}",
+        "chapterGoal": "- 本章核心推进应围绕（摘录）：{{value}}",
+        "foreshadowing": "- 结合近期伏笔决定是否继续铺设、推进或回收（摘录）：{{value}}",
+        "timeline": "- 保持时间线连续（要点摘录）：{{value}}",
+        "searchResults": "- 参考记忆库相关命中补足场景细节（摘录）：{{value}}",
+        "recentSummaries": "- 注意承接最近剧情（摘录）：{{value}}"
       }
     },
     "revisionFeedback": {

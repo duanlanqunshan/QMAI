@@ -19,13 +19,13 @@ describe("深度改稿写回安全", () => {
     const collectText = vi.fn().mockResolvedValueOnce("计划").mockResolvedValueOnce("修改建议：请先核对人物动机和既定事实。".repeat(40))
     await expect(runDeepChapterEdit({ userRequest: "修改", chapters: [{ chapterNumber: 1, content: original }], llmConfig }, undefined, { collectText })).rejects.toThrow("没有返回有效")
   })
-  it("仅返回思考后的重试保留输出额度", async () => {
+  it("仅返回思考后的重试保留原思考档位并增加结果余量", async () => {
     const collectText = vi.fn()
       .mockRejectedValueOnce(new Error("reasoning / chain-of-thought, but no actual response content"))
       .mockResolvedValueOnce("计划")
       .mockResolvedValueOnce("【第1章】\n<<<<<<< SEARCH\n旧句\n=======\n新句\n>>>>>>> REPLACE")
     await runDeepChapterEdit({ userRequest: "修改", chapters: [{ chapterNumber: 1, content: "旧句" }], llmConfig }, undefined, { collectText })
-    expect(collectText.mock.calls[1][3]).toMatchObject({ max_tokens: 16384, reasoning: { mode: "off" } })
+    expect(collectText.mock.calls[1][3]).toMatchObject({ max_tokens: 32768, reasoning: { mode: "low" } })
   })
   it("底层在取消后正常结束也不能接受修改稿", async () => {
     const controller = new AbortController()

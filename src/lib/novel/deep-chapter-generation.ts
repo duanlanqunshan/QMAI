@@ -1,20 +1,35 @@
 import type { LlmConfig } from "@/stores/wiki-store"
-import { streamChat, type ChatMessage, type RequestOverrides, type StreamCallbacks } from "@/lib/llm-client"
+import { streamChat, DEFAULT_LLM_REQUEST_TIMEOUT_MS, type ChatMessage, type RequestOverrides, type StreamCallbacks } from "@/lib/llm-client"
 import { resolveUserVisibleReasoning } from "@/lib/user-visible-reasoning"
+import { nextReasoningOutputBudget, resolveGenerationBudget } from "@/lib/generation-budget"
+import { isReasoningOnlyResponseError } from "@/lib/llm-errors"
 import { useWikiStore } from "@/stores/wiki-store"
-import { buildContextPack, contextPackToPrompt, contextPackToPromptWithReport, type ContextPack } from "./context-engine"
+import { buildContextPack, contextPackToPrompt, contextPackToPromptWithReport, extractChapterNumberFromTask, type ContextPack } from "./context-engine"
 import { resolveNovelModel } from "./model-resolver"
 import { reviewChapter, reviewChapterWithStatus, type NovelReviewResult } from "./review-adapter"
 import type { TaskRouteResult } from "./task-router"
+import type { ChapterQualityStatus, ChapterReviewMode } from "./chapter-quality"
+import {
+  extractUserSpecifiedChapterTitle,
+  generateChapterTitleCandidates,
+  isPlaceholderChapterTitle,
+  listMeaningfulChapterTitles,
+  loadStoredChapterTitle,
+  type ChapterTitleInfo,
+} from "./chapter-title"
+import { stripTitleRuleNoteFromContent } from "./chapter-content-cleanup"
 import type { GoldenThreeChapterRequest } from "./golden-three-chapters"
 import {
   resolveChapterLengthSpec,
   type ChapterLengthSpec,
   buildDeepChapterBriefPrompt,
+  buildDeepChapterContinuationPrompt,
   buildDeepChapterDraftPrompt,
   buildDeepChapterExpansionPrompt,
   buildDeepChapterFinalPolishPrompt,
   buildDeepChapterRevisionPrompt,
+  isDraftCompleteSentinel,
+  trimSeamOverlap,
 } from "./deep-chapter-prompts"
 
 export interface DeepChapterGenerationInput {
@@ -37,6 +52,7 @@ export interface DeepChapterGenerationCallbacks {
   onStageOutput?: (stage: DeepChapterStage, title: string, content: string) => void
   onFinalContent?: (content: string) => void
   onCheckpoint?: (checkpoint: DeepChapterGenerationResumeCheckpoint) => void
+  onPreviousChaptersAnalysisStatus?: (status: { injected: boolean; detail: string }) => void
   onContextReport?: (report: import("./context-engine").ContextPromptResult & { prompt: string }) => void
 }
 
@@ -55,6 +71,7 @@ export interface DeepChapterGenerationResult {
   draftContent: string
   reviewResults: NovelReviewResult[]
   revised: boolean
+  qualityStatus: ChapterQualityStatus
 }
 
 export type DeepChapterGenerationResumeStage =
@@ -75,6 +92,7 @@ export interface DeepChapterGenerationResumeCheckpoint {
   /** Optional in v1 for backward compatibility; absent legacy state is inferred conservatively. */
   reviewStatus?: "completed" | "failed"
   reviewFailureReason?: string
+  reviewMode?: "full" | "compact"
   currentContent?: string
 }
 
@@ -84,6 +102,8 @@ export interface DeepChapterGenerationDeps {
   contextPackToPromptWithReport?: typeof contextPackToPromptWithReport
   reviewChapter: typeof reviewChapter
   reviewChapterWithStatus?: typeof reviewChapterWithStatus
+  /** 纯占位章的自动命名；测试/兼容调用未提供时只回退，不影响正文。 */
+  generateChapterTitles?: typeof generateChapterTitleCandidates
   streamChat: (
     config: LlmConfig,
     messages: ChatMessage[],
@@ -99,6 +119,7 @@ const defaultDeps: DeepChapterGenerationDeps = {
   contextPackToPromptWithReport,
   reviewChapter,
   reviewChapterWithStatus,
+  generateChapterTitles: generateChapterTitleCandidates,
   streamChat,
 }
 
@@ -114,6 +135,25 @@ const PREVIOUS_CHAPTERS_TIMEOUT_MS = 2 * 60 * 1000
 const TASK_BRIEF_TIMEOUT_MS = 3 * 60 * 1000
 const DRAFT_TIMEOUT_MS = 8 * 60 * 1000
 const EXPANSION_TIMEOUT_MS = 3 * 60 * 1000
+
+// 断流自动续写（2026-11-09 多段生成引擎）：流异常中断/触发 length 上限时，
+// 自动从实际断点续写（带前文末段锚 + 任务书物理状态清单 + 禁复述指令）；
+// 重试耗尽才回退到「保留半成品 + 继续未完成」的旧行为。
+const MAX_DRAFT_CONTINUATIONS = 2
+// 片段短于此值不值得续写（续写一段几十字的碎片价值极低），直接走扩写/失败路径。
+const MIN_CONTINUABLE_CHARS = 200
+
+/** 拼接续写片段：剪掉开头复述的前文末句与重复标题；前文以句末标点收尾时换行拼接，半句中断则直接接字。 */
+function joinDraftSegments(existing: string, piece: string): string {
+  const cleaned = piece
+    .replace(/^\s*#{1,3}\s*第[^\n]*\n+/, "")
+    .trim()
+  if (!cleaned) return existing
+  const trimmed = trimSeamOverlap(existing, cleaned)
+  if (!trimmed) return existing
+  const endsSentence = /[。！？…」』”]\s*$/.test(existing)
+  return `${existing.trimEnd()}${endsSentence ? "\n" : ""}${trimmed}`
+}
 const REVISION_TIMEOUT_MS = 4 * 60 * 1000
 const FINAL_POLISH_TIMEOUT_MS = 5 * 60 * 1000
 
@@ -188,22 +228,44 @@ export async function runDeepChapterGeneration(
 ): Promise<DeepChapterGenerationResult> {
   assertNotAborted(signal)
   const resumeCheckpoint = input.resumeCheckpoint
+  if (input.chapterNumber === undefined) {
+    let resolvedChapterNumber = extractChapterNumberFromTask(input.userRequest)
+    if (!resolvedChapterNumber) {
+      const selectedFile = useWikiStore.getState().selectedFile
+      if (selectedFile) {
+        const { readSelectedChapterNumberForFile } = await import("./chapter-utils")
+        resolvedChapterNumber = await readSelectedChapterNumberForFile(selectedFile).catch(() => null) ?? undefined
+      }
+    }
+    if (resolvedChapterNumber) input = { ...input, chapterNumber: resolvedChapterNumber }
+  }
   const writingConfig = resolveWritingConfig(input.llmConfig)
   const lengthSpec = resolveCurrentChapterLengthSpec()
   const { loadCustomDeAiSkill } = await import("./de-ai-adapter")
   const customDeAiSkill = await loadCustomDeAiSkill(input.projectPath)
 
-  // 通道健康探测（阶段-1）：写作通道挂死/空响应时在 30 秒内中止，不让用户白等
-  // 几分钟才发现失败（2026-11-02 起每次深度生成前执行一次）。
+  // 联通性探测只确认是否有有效输出；思考也算可达，正文由正式阶段验证。
   await probeWritingChannel(writingConfig, deps, signal, callbacks)
   assertNotAborted(signal)
 
   // 输出预算降档状态：跨阶段共享。某阶段空响应降档后，后续阶段直接从降档值起步，
   // 避免每个阶段都重新撞一次通道的大预算不稳定区。
-  let currentBudget = lengthSpec.maxOutputTokens
+  // NIM GLM（思考无法关闭）按端点取 ≥32768（resolveGenerationBudget 为思考与结果共同
+  // 预留空间）；从字数规格直接取 12000 会被思考吃干，深度写作整链路空响应。
+  let currentBudget = resolveGenerationBudget(writingConfig, lengthSpec.maxOutputTokens).initial
 
   // 阶段0：前情分析（仅当章节号>1时）
   let previousChaptersAnalysis = ""
+  const previousAnalysisReport = {
+    injected: false,
+    detail: resumeCheckpoint
+      ? "未启动：恢复生成沿用已有上下文。"
+      : input.chapterNumber === 1
+        ? "第1章无需前情分析，没有前章。"
+        : input.chapterNumber
+          ? "未获得前情分析：未找到可读取的前章，或模型未返回有效内容。"
+          : "未启动：未识别目标章号。",
+  }
   if (input.chapterNumber && input.chapterNumber > 1 && !resumeCheckpoint) {
     callbacks.onThinking?.(formatStageThinking("阶段0：前情分析", "正在读取并分析前3章完整内容..."))
     const { analyzePreviousChapters } = await import("./previous-chapters-analysis")
@@ -225,11 +287,13 @@ export async function runDeepChapterGeneration(
         { mode: "low" },
       )
       if (previousChaptersAnalysis) {
+        previousAnalysisReport.injected = true
+        previousAnalysisReport.detail = `已生成并注入前情分析（${previousChaptersAnalysis.length} 字）。`
         callbacks.onThinking?.(formatStageThinking(
           "阶段0：前情分析",
           `已完成前情分析（${previousChaptersAnalysis.length}字）\n\n${previousChaptersAnalysis.slice(0, 500)}...`
         ))
-        callbacks.onStageOutput?.("context", "阶段0·前情分析", previousChaptersAnalysis)
+        callbacks.onStageOutput?.("context", "阶段0：前情分析", previousChaptersAnalysis)
       }
     } catch (error) {
       if (signal?.aborted) {
@@ -240,6 +304,7 @@ export async function runDeepChapterGeneration(
       const reason = prevTimedOut
         ? `阶段0前情分析超过${Math.round(PREVIOUS_CHAPTERS_TIMEOUT_MS / 60000)}分钟未完成，已跳过。`
         : `阶段0前情分析失败（${error instanceof Error ? error.message : String(error)}），已跳过。`
+      previousAnalysisReport.detail = reason
       callbacks.onThinking?.(formatStageThinking("阶段0：前情分析", reason))
       previousChaptersAnalysis = ""
     } finally {
@@ -247,6 +312,7 @@ export async function runDeepChapterGeneration(
       prevController.signal.removeEventListener("abort", onPrevAbort)
     }
   }
+  callbacks.onPreviousChaptersAnalysisStatus?.(previousAnalysisReport)
   assertNotAborted(signal)
 
   const contextResult = await safeBuildChapterContextPack(
@@ -259,6 +325,9 @@ export async function runDeepChapterGeneration(
   assertNotAborted(signal)
   const novelConfig = useWikiStore.getState().novelConfig
   const contextBudget = novelConfig.contextTokenBudget > 0 ? novelConfig.contextTokenBudget : 128000
+  // 两段式生成（实验开关，默认关）：阶段3按任务书分段规划拆前后两段、每段开 low 思考；
+  // 断流自动续写不受此开关影响、始终启用。
+  const twoSegmentMode = novelConfig.deepTwoSegmentMode === true
   const contextPromptResult = (deps.contextPackToPromptWithReport ?? contextPackToPromptWithReport)(contextPack, contextBudget)
   const contextPrompt = [
     previousChaptersAnalysis ? `## 前情分析\n\n${previousChaptersAnalysis}` : "",
@@ -271,7 +340,8 @@ export async function runDeepChapterGeneration(
   if (!resumeCheckpoint) {
   const contextWarnings = collectContextWarnings(contextPack, contextResult.failureReason)
   const contextThinking = formatContextThinking(input, contextPack, contextResult.failureReason, contextWarnings)
-    callbacks.onThinking?.(contextThinking)
+    // 阶段产物只经 onStageOutput 发布一次（2026-11-19 去重：此前 onThinking 与
+    // onStageOutput 各推一份、标题还不一致，导致阶段1 内容在思考区出现两遍）。
     callbacks.onStageOutput?.(
       "context",
     contextWarnings.length > 0 ? "阶段1·上下文分析 ⚠️ 资料需检查" : "阶段1·上下文分析",
@@ -294,6 +364,7 @@ export async function runDeepChapterGeneration(
           input.chapterNumber,
           input.goldenThreeChapter,
           lengthSpec,
+          { twoSegment: twoSegmentMode },
         ),
       }],
       deps,
@@ -326,12 +397,12 @@ export async function runDeepChapterGeneration(
       ))
     }
     assertNotAborted(signal)
-    const briefOutput = formatStageThinking("阶段2：写作任务书 ✅", taskBrief)
-    callbacks.onThinking?.(briefOutput)
-    callbacks.onStageOutput?.("task_brief", "阶段2·写作任务书 ✅", taskBrief)
+    // 去重（2026-11-19）：完成产物只经 onStageOutput 推送一次，标题与流式块
+    // （"阶段2：写作任务书"）一致 → 渲染器按标题替换，不再出现 2~3 份任务书。
+    callbacks.onStageOutput?.("task_brief", "阶段2：写作任务书", taskBrief)
     callbacks.onCheckpoint?.(createResumeCheckpoint(input, "after_task_brief", { taskBrief }))
   } else if (!resumeCheckpoint || checkpointStageAtLeast(resumeCheckpoint, "after_task_brief")) {
-    callbacks.onStageOutput?.("task_brief", "阶段2·写作任务书（恢复）", taskBrief)
+    callbacks.onStageOutput?.("task_brief", "阶段2：写作任务书（恢复）", taskBrief)
   }
 
   let draftContent = hasCheckpointDraft(resumeCheckpoint) ? resumeCheckpoint.draftContent.trim() : ""
@@ -348,14 +419,16 @@ export async function runDeepChapterGeneration(
           input.chapterNumber,
           input.goldenThreeChapter,
           lengthSpec,
+          { twoSegment: twoSegmentMode },
         ),
       }],
       deps,
       signal,
       (partial) => callbacks.onThinking?.(formatStageThinking("阶段3：正文初稿", partial)),
-      // 阶段3是写作执行任务（照任务书写正文），关闭思考：thinking token 与正文共享
-      // max_tokens，思考一长正文就被截断成 0 字（GLM flash 实测整章如此）。
-      { max_tokens: lengthSpec.maxOutputTokens, reasoning: { mode: "off" } },
+      // 单段模式（默认）关闭思考：thinking token 与正文共享 max_tokens，思考一长正文
+      // 就被截断成 0 字（GLM flash 实测整章如此）。两段式模式每段只有约半章正文，
+      // low 思考装得下（思考 ~1-2k + 正文 ~3-4k token，稳定区 ≤8192~12000）。
+      { max_tokens: lengthSpec.maxOutputTokens, reasoning: { mode: twoSegmentMode ? "low" : "off" } },
       DRAFT_TIMEOUT_MS,
       "3正文初稿",
       budgetLadderFrom(currentBudget),
@@ -373,17 +446,129 @@ export async function runDeepChapterGeneration(
       )
     }
     draftContent = ensureChapterHeading(draftResult.content, taskBrief, input.chapterNumber)
-    if (draftResult.degradeReason && draftContent.trim()) {
-      // F2：失败但保留已生成 partial 初稿，让用户在聊天里看到部分内容
+
+    // 断流自动续写引擎（2026-11-09 多段生成引擎）：
+    // 检测到流异常中断（降级：网络错误/超时等）时，不再就地放弃等用户点「继续未完成」，
+    // 自动从实际断点续写（前文末段锚 + 任务书物理状态清单 + 禁复述指令），最多 2 次；
+    // 全部失败才回退到「保留半成品」的旧行为。
+    // 注：finishReason=length（额度截断）由 collectModelTextWithStageGuard 内置续写处理，不在此重复。
+    let draftBroken = Boolean(draftResult.degradeReason)
+
+    // 两段式模式：段1 收笔后主动发起段2（计划内续写，开 low 思考写完剩余场景与结尾钩子）。
+    // 段2 与断流续写共用同一接缝协议——若段1意外写完整章，段2 返回 COMPLETE 哨兵跳过。
+    if (twoSegmentMode) {
+      assertNotAborted(signal)
+      const seg2Result = await collectModelTextWithStageGuard(
+        writingConfig,
+        [{
+          role: "user",
+          content: buildDeepChapterContinuationPrompt(
+            contextPrompt,
+            taskBrief,
+            draftContent,
+            input.userRequest,
+            input.chapterNumber,
+            input.goldenThreeChapter,
+            lengthSpec,
+            { plannedSecond: true },
+          ),
+        }],
+        deps,
+        signal,
+        (partial) => callbacks.onThinking?.(formatStageThinking("阶段3：后半段正文", partial)),
+        { max_tokens: lengthSpec.maxOutputTokens, reasoning: { mode: "low" } },
+        DRAFT_TIMEOUT_MS,
+        "3后半段正文",
+        budgetLadderFrom(currentBudget),
+      )
+      if (seg2Result.usedBudget) currentBudget = seg2Result.usedBudget
+      const seg2Text = stripThinkTagsFinal(seg2Result.content).trim()
+      if (seg2Text && !isDraftCompleteSentinel(seg2Text)) {
+        draftContent = joinDraftSegments(draftContent, seg2Text)
+      }
+      draftBroken = draftBroken || Boolean(seg2Result.degradeReason)
+    }
+
+    let continuationAttempts = 0
+    let sentinelExited = false
+    // 触发面（2026-11-10 扩大）：流异常中断【或】正文未达软下限都续写——后者覆盖
+    // 「模型提前收笔/思考挤占正文/通道干净地提前结束」等一切短章形态（GLM 通道实测
+    // 2179 字提前收章即此因）；COMPLETE 哨兵保证对已完整章节的续写无害。
+    while (
+      (draftBroken || countChapterChars(draftContent) < lengthSpec.minChars)
+      && continuationAttempts < MAX_DRAFT_CONTINUATIONS
+      && countChapterChars(draftContent) >= MIN_CONTINUABLE_CHARS
+    ) {
+      continuationAttempts += 1
+      assertNotAborted(signal)
+      callbacks.onThinking?.(formatStageThinking(
+        "阶段3：断点续写",
+        `检测到${draftBroken ? "生成异常中断" : "正文未达目标字数"}（当前约 ${countChapterChars(draftContent)} 字），正在从断点自动续写（第 ${continuationAttempts}/${MAX_DRAFT_CONTINUATIONS} 次）…`,
+      ))
+      const contResult = await collectModelTextWithStageGuard(
+        writingConfig,
+        [{
+          role: "user",
+          content: buildDeepChapterContinuationPrompt(
+            contextPrompt,
+            taskBrief,
+            draftContent,
+            input.userRequest,
+            input.chapterNumber,
+            input.goldenThreeChapter,
+            lengthSpec,
+          ),
+        }],
+        deps,
+        signal,
+        (partial) => callbacks.onThinking?.(formatStageThinking("阶段3：断点续写", partial)),
+        // 续写发生在通道脆弱时刻，求快求稳：思考关闭
+        { max_tokens: lengthSpec.maxOutputTokens, reasoning: { mode: "off" } },
+        DRAFT_TIMEOUT_MS,
+        "3断点续写",
+        budgetLadderFrom(currentBudget),
+      )
+      if (contResult.usedBudget) currentBudget = contResult.usedBudget
+      const contText = stripThinkTagsFinal(contResult.content).trim()
+      if (contText && isDraftCompleteSentinel(contText)) {
+        // 前文实际已写完整章：无需拼接，中断发生在收尾之后
+        sentinelExited = true
+        draftBroken = false
+        break
+      }
+      if (contText) {
+        const beforeChars = countChapterChars(draftContent)
+        draftContent = joinDraftSegments(draftContent, contText)
+        if (countChapterChars(draftContent) - beforeChars < 30) {
+          // 续写没有有效产出（空转/复述被接缝去重剪光），停止空转烧通道
+          break
+        }
+      }
+      draftBroken = Boolean(contResult.degradeReason)
+    }
+
+    if (draftBroken) {
+      // 回退旧行为：保留半成品，用户可「继续未完成」（恢复快照）或「重新生成」
       callbacks.onThinking?.(formatStageThinking(
         "阶段3：正文初稿",
-        `${draftResult.degradeReason}\n\n已保留部分初稿（约 ${countChapterChars(draftContent)} 字），可继续扩写或在对话框查看。`,
+        `正文生成异常中断，自动续写 ${continuationAttempts} 次后仍未补全`
+          + `${countChapterChars(draftContent) < MIN_CONTINUABLE_CHARS ? "（片段过短，未执行续写）" : ""}，`
+          + `已保留部分初稿（约 ${countChapterChars(draftContent)} 字），可继续扩写或在对话框查看。`,
       ))
-    } else if (draftResult.degradeReason && !draftContent.trim()) {
-      // 完全无输出：抛错让用户停下选模型/切普通写作模式（不能让整章空白）
-      assertNotAborted(signal)
-      throw new Error(`阶段3初稿${draftResult.degradeReason.replace(/^阶段3正文初稿/, "")}`)
+    } else if (sentinelExited) {
+      callbacks.onThinking?.(formatStageThinking(
+        "阶段3：正文初稿",
+        `模型确认前文已完整收章（约 ${countChapterChars(draftContent)} 字，未达目标字数但按模型判断已收束），跳过续写拼接。`,
+      ))
+    } else if (continuationAttempts > 0) {
+      callbacks.onThinking?.(formatStageThinking(
+        "阶段3：正文初稿",
+        `初稿未完整（异常中断或字数不足），已自动断点续写 ${continuationAttempts} 次补全，当前约 ${countChapterChars(draftContent)} 字。`,
+      ))
     }
+    // 注：超长正文不做阶段3自动整理——历史决策（见 deep-chapter-generation.spec
+    // 「sends long drafts directly to review without a stage 4 length rewrite」等回归锁）：
+    // 长稿直接进审稿，由审稿维度与人工判断处理；字数控制靠提示词预算前置约束。
     assertNotAborted(signal)
     if (countChapterChars(draftContent) < lengthSpec.minChars) {
       const expandResult = await collectModelTextWithStageGuard(
@@ -448,7 +633,7 @@ export async function runDeepChapterGeneration(
           `扩写后仍不足 ${lengthSpec.minChars} 字（当前 ${countChapterChars(draftContent)} 字），已记录为阻断项，等待阶段5返修强制处理。`,
         ))
       }
-      callbacks.onStageOutput?.("expansion", "阶段3·正文扩写补足 ✅", draftContent)
+      callbacks.onStageOutput?.("expansion", "阶段3：正文扩写补足", draftContent)
     }
     const draftSummary = [
       draftContent,
@@ -456,10 +641,10 @@ export async function runDeepChapterGeneration(
       `初稿生成完成，约 ${countChapterChars(draftContent)} 字。`,
     ].join("\n")
     callbacks.onThinking?.(formatStageThinking("阶段3：正文初稿", draftSummary))
-    callbacks.onStageOutput?.("draft", `阶段3·正文初稿 ✅（约 ${countChapterChars(draftContent)} 字）`, draftContent)
+    callbacks.onStageOutput?.("draft", "阶段3：正文初稿", draftContent)
     callbacks.onCheckpoint?.(createResumeCheckpoint(input, "after_draft", { taskBrief, draftContent }))
   } else if (!resumeCheckpoint || checkpointStageAtLeast(resumeCheckpoint, "after_draft")) {
-    callbacks.onStageOutput?.("draft", `阶段3·正文初稿（恢复）约 ${countChapterChars(draftContent)} 字`, draftContent)
+    callbacks.onStageOutput?.("draft", "阶段3：正文初稿（恢复）", draftContent)
   }
 
   // 空正文硬门（新生成与恢复路径都会经过）：两轮生成后仍几乎没有正文（如只返回章节标题，
@@ -477,6 +662,7 @@ export async function runDeepChapterGeneration(
 
   let reviewCompleted = hasCheckpointReview(resumeCheckpoint) && resumeCheckpoint.reviewStatus !== "failed"
   let reviewFailureReason = resumeCheckpoint?.reviewFailureReason ?? ""
+  let reviewMode: "full" | "compact" = resumeCheckpoint?.reviewMode ?? "full"
   let reviewResults = hasCheckpointReview(resumeCheckpoint) ? resumeCheckpoint.reviewResults : []
   // 只有旧数组接口时，空数组无法区分“通过”与“失败后吞错”，保守显示未完成。
   if (!hasCheckpointReview(resumeCheckpoint) && !deps.reviewChapterWithStatus) {
@@ -493,10 +679,11 @@ export async function runDeepChapterGeneration(
     try {
       if (deps.reviewChapterWithStatus) {
         const result = signal
-          ? await deps.reviewChapterWithStatus(input.projectPath, draftContent, input.chapterNumber, { onThinking: callbacks.onThinking }, signal)
-          : await deps.reviewChapterWithStatus(input.projectPath, draftContent, input.chapterNumber, { onThinking: callbacks.onThinking })
+          ? await deps.reviewChapterWithStatus(input.projectPath, draftContent, input.chapterNumber, { onThinking: callbacks.onThinking }, signal, { contextPack })
+          : await deps.reviewChapterWithStatus(input.projectPath, draftContent, input.chapterNumber, { onThinking: callbacks.onThinking }, undefined, { contextPack })
         reviewCompleted = result.status === "completed"
         reviewResults = result.status === "completed" ? result.issues : []
+        if (result.status === "completed") reviewMode = result.mode ?? "full"
         if (result.status === "failed") reviewFailureReason = result.reason
       } else {
         // 兼容既有调用方注入的旧数组 API；生产默认路径使用带状态的新接口。
@@ -521,21 +708,22 @@ export async function runDeepChapterGeneration(
       if (!alreadyFlagged) reviewResults.unshift(pendingLengthIssue)
     }
     assertNotAborted(signal)
-    const reviewOutput = formatReviewThinking(reviewResults)
-    callbacks.onThinking?.(reviewOutput)
+    const reviewOutput = formatReviewThinking(reviewResults, reviewCompleted)
+    callbacks.onThinking?.(formatStageThinking("阶段4：AI审稿", reviewOutput))
     const blockingCount = reviewResults.filter((i) => i.severity === "error").length
     callbacks.onStageOutput?.(
       "review",
+      "阶段4：AI审稿",
       reviewCompleted
-        ? `阶段4·AI审稿 ✅（${blockingCount}个阻断 / ${reviewResults.length}个问题）`
-        : "阶段4·AI审稿 ⚠️ 未完成",
-      reviewCompleted ? reviewOutput : `${reviewFailureReason || "审稿未能完成，不能视为审稿通过。"}\n\n${reviewOutput}`,
+        ? `${reviewMode === "compact" ? "⚠️ 精简硬约束审稿完成（完整分析已降级）" : "✅ 审稿完成"}：${blockingCount}个阻断 / ${reviewResults.length}个问题。\n\n${reviewOutput}`
+        : `⚠️ 审稿未完成。${reviewFailureReason || "审稿未能完成，不能视为审稿通过。"}\n\n${reviewOutput}`,
     )
     callbacks.onCheckpoint?.(createResumeCheckpoint(input, "after_review", {
       taskBrief,
       draftContent,
       reviewResults,
       reviewStatus: reviewCompleted ? "completed" : "failed",
+      reviewMode,
       ...(reviewCompleted ? {} : { reviewFailureReason }),
     }))
   } else if (resumeCheckpoint && checkpointStageAtLeast(resumeCheckpoint, "after_review")) {
@@ -545,7 +733,7 @@ export async function runDeepChapterGeneration(
       restoredReviewPassed
         ? "阶段4·AI审稿（恢复）✅ 已通过"
         : `阶段4·AI审稿（恢复）⚠️ ${reviewCompleted ? "发现问题" : "未完成/需重新审稿"}`,
-      [reviewFailureReason, formatReviewThinking(reviewResults)].filter(Boolean).join("\n\n"),
+      [reviewFailureReason, formatReviewThinking(reviewResults, reviewCompleted)].filter(Boolean).join("\n\n"),
     )
   }
 
@@ -558,10 +746,10 @@ export async function runDeepChapterGeneration(
     revised = true
   } else if (blockingIssues.length === 0) {
     callbacks.onThinking?.(formatStageThinking(
-      "阶段5：无需自动返修",
+      reviewCompleted ? "阶段5：无需自动返修" : "阶段5：跳过自动返修（审稿未完成）",
       reviewCompleted
         ? "AI审稿已完成且未发现阻断问题，跳过自动返修，进入阶段6简单审查与去AI味。"
-        : "AI审稿未完成；保留正文继续润色，但不得将本章视为已通过审稿。",
+        : "AI审稿未完成，无法判断是否需要返修；保留正文继续润色，但不得将本章视为已通过审稿。",
     ))
   } else {
     const revResult = await collectModelTextWithStageGuard(
@@ -620,7 +808,7 @@ export async function runDeepChapterGeneration(
     callbacks.onThinking?.(formatStageThinking("阶段5：自动返修", revSummary))
     callbacks.onStageOutput?.(
       "revision",
-      `阶段5·自动返修 ✅（约 ${countChapterChars(revisedContent)} 字）`,
+      "阶段5：自动返修",
       revisedContent,
     )
     currentContent = revisedContent
@@ -633,7 +821,7 @@ export async function runDeepChapterGeneration(
     }))
   }
 
-  const polishedContent = await finalPolishChapter(
+  const polishOutcome = await finalPolishChapter(
     writingConfig,
     contextPrompt,
     taskBrief,
@@ -645,9 +833,33 @@ export async function runDeepChapterGeneration(
     customDeAiSkill || undefined,
     lengthSpec,
   )
-  const finalContent = preserveChapterHeading(currentContent, polishedContent, taskBrief, input.chapterNumber)
-  const postPolishReview = await reviewPolishedChapter(finalContent, currentContent, input.projectPath, input.chapterNumber, deps, signal)
-  const finalReviewCompleted = postPolishReview?.startsWith("通过") ?? false
+  const polishedWithHeading = preserveChapterHeading(currentContent, polishOutcome.content, taskBrief, input.chapterNumber)
+  const titled = await applyChapterTitleWorkflow(
+    polishedWithHeading,
+    taskBrief,
+    contextPack,
+    input,
+    writingConfig,
+    callbacks,
+    deps,
+    signal,
+  )
+  const finalContent = titled.content
+  assertNotAborted(signal)
+  const postPolishReview = await reviewPolishedChapter({
+    finalContent,
+    prePolishContent: currentContent,
+    projectPath: input.projectPath,
+    chapterNumber: input.chapterNumber,
+    deps,
+    signal,
+    contextPack,
+    initialReviewCompleted: reviewCompleted,
+  })
+  const finalReviewCompleted = postPolishReview.passed
+  // 终审完成时展示终审问题；终审失败/跳过则保留初审详情，不用空数组抹掉已有结果。
+  const displayedReviewIssues = postPolishReview.status === "completed" ? postPolishReview.issues : reviewResults
+  const displayedReviewSource = postPolishReview.status === "completed" ? "final" as const : "initial" as const
   // 终稿字数门（软性警告，不阻止保存）：返修/润色阶段若被截断，字数可能反而比初稿少
   //（2026-11-02 实测：初稿 3406 字 → 终稿 1491 字仍标"完成"）。让用户在保存前看到明确警告。
   const finalChars = countChapterChars(finalContent)
@@ -655,16 +867,24 @@ export async function runDeepChapterGeneration(
   callbacks.onThinking?.(formatStageThinking(
     "阶段7：完成",
     [
-      revised ? "采用返修并完成简单审查、去AI味后的正文作为最终正文。" : "已完成最后一遍简单审查与去AI味。",
-      `终稿字数：约 ${finalChars} 字${shortFinal ? `（低于软下限 ${lengthSpec.minChars} 字，本轮生成不完整——建议「继续未完成」或「重新生成」补足后再保存）` : "（达标）"}。`,
-      postPolishReview ? `终稿一致性复核：${postPolishReview}` : "终稿一致性复核：未能完成，请人工检查。",
-      !reviewCompleted ? "前置 AI 审稿未完成，本章不能视为审稿通过。" : "",
+      polishOutcome.completed
+        ? revised ? "正文生成、返修与润色已完成。" : "正文生成与润色已完成。"
+        : `${revised ? "正文生成与返修已完成" : "正文生成已完成"}；最终润色未完成，已保留润色前正文。`,
+      `终稿字数：约 ${finalChars} 字${shortFinal ? `（低于软下限 ${lengthSpec.minChars} 字，本轮生成不完整——建议「继续未完成」或「重新生成」补足后再保存）` : "（达标；字数达标不代表审稿通过）"}。`,
+      reviewCompleted
+        ? `前置 AI 初审：${reviewMode === "compact" ? "精简硬约束审稿完成（完整分析已降级）" : "完整审稿完成"}。`
+        : "前置 AI 审稿未完成，本章不能视为审稿通过。",
+      `终稿一致性复核：${postPolishReview.message}`,
     ].filter(Boolean).join("\n"),
   ))
   callbacks.onStageOutput?.(
     "final_polish",
-    `阶段6·简单审查与去AI味${finalReviewCompleted ? " + 终稿复核 ✅" : " ⚠️ 终稿复核未完成/需人工确认"}${shortFinal ? " ⚠️ 正文偏短" : ""}`,
-    postPolishReview ? `${finalContent}\n\n【终稿一致性复核】\n${postPolishReview}` : finalContent,
+    "阶段6：简单审查与去AI味",
+    [
+      finalReviewCompleted ? "✅ 终稿复核已通过。" : "⚠️ 终稿复核未完成/需人工确认。",
+      shortFinal ? `⚠️ 正文偏短：约 ${finalChars} 字，低于软下限 ${lengthSpec.minChars} 字。` : "",
+      `${finalContent}\n\n【终稿一致性复核】\n${postPolishReview.message}`,
+    ].filter(Boolean).join("\n\n"),
   )
   callbacks.onFinalContent?.(finalContent)
   return {
@@ -673,7 +893,27 @@ export async function runDeepChapterGeneration(
     draftContent,
     reviewResults,
     revised,
+    qualityStatus: {
+      initialReview: reviewCompleted ? "completed" : "failed",
+      finalReview: postPolishReview.status,
+      initialReviewMode: reviewMode,
+      finalReviewMode: postPolishReview.mode,
+      requiresManualReview: !reviewCompleted || !postPolishReview.passed,
+      polishCompleted: polishOutcome.completed,
+      ...(!reviewCompleted ? { initialReviewReason: reviewFailureReason || "审稿未完成" } : {}),
+      ...(!postPolishReview.passed ? { finalReviewReason: postPolishReview.message } : {}),
+      blockingIssueCount: displayedReviewIssues.filter((item) => item.severity === "error").length,
+      reviewIssues: displayedReviewIssues,
+      reviewIssueSource: displayedReviewSource,
+      chapterTitle: titled.info,
+    },
   }
+}
+
+interface FinalPolishOutcome {
+  content: string
+  completed: boolean
+  reason?: string
 }
 
 async function finalPolishChapter(
@@ -687,14 +927,12 @@ async function finalPolishChapter(
   signal?: AbortSignal,
   customDeAiSkill?: string,
   lengthSpec: ChapterLengthSpec = resolveChapterLengthSpec(),
-): Promise<string> {
+): Promise<FinalPolishOutcome> {
   assertNotAborted(signal)
   callbacks.onThinking?.(formatStageThinking("阶段6：简单审查与去AI味", "正在进行最后一遍简单审查，去除复读、机械套话和 AI 味。"))
 
-  // 阶段6是轻量润色（去复读、去机械套话、轻度去 AI 味），不需要复杂推演。
-  // 显式关闭 reasoning，避免思考型模型只输出思考过程、耗尽 max_tokens、
-  // 不输出正文，最终触发 "reasoning but no content" 整体失败。
-  // 阶段3初稿 + 阶段4审稿 + 阶段5返修 已经完成深度推理。
+  // 沿用阶段6的轻量请求档位，但恢复不依赖端点能否关闭思考。
+  // 始终思考的模型也由通用阶段守卫观测活动、预留结果空间并处理截断。
   const polished = await runFinalPolishWithFallback(
     writingConfig,
     contextPrompt,
@@ -708,8 +946,14 @@ async function finalPolishChapter(
     lengthSpec,
   )
   assertNotAborted(signal)
-  const polishedClean = stripThinkTagsFinal(polished).trim()
-  if (!polishedClean) return currentContent
+  const polishedClean = stripThinkTagsFinal(polished.content).trim()
+  if (!polishedClean) {
+    return {
+      content: currentContent,
+      completed: false,
+      reason: polished.reason ?? "最终润色未返回有效正文，已保留润色前正文。",
+    }
+  }
 
   // P1-6 质量门：最终润色不得把已达标章节压到过短（含被清洗后低于软下限的情况）。
   // 一旦跌破软下限或相比润色前损失超过 15%，直接回退到润色前正文，保住字数与已完成返修成果。
@@ -720,9 +964,13 @@ async function finalPolishChapter(
       "阶段6：简单审查与去AI味",
       `润色后字数回退保护触发：润色前 ${prevChars} 字 → 润色后 ${nextChars} 字（软下限 ${lengthSpec.minChars}），已放弃润色结果，保留润色前正文。`,
     ))
-    return currentContent
+    return {
+      content: currentContent,
+      completed: false,
+      reason: `润色后字数回退保护触发，已保留润色前正文（润色前 ${prevChars} 字 → 润色后 ${nextChars} 字）。`,
+    }
   }
-  return polishedClean
+  return { content: polishedClean, completed: true }
 }
 
 async function runFinalPolishWithFallback(
@@ -736,19 +984,8 @@ async function runFinalPolishWithFallback(
   signal: AbortSignal | undefined,
   customDeAiSkill: string | undefined,
   lengthSpec: ChapterLengthSpec,
-): Promise<string> {
-  // 阶段6独立超时：5 分钟。阶段5/6 已经有可用正文（阶段3初稿或阶段5返修），
-  // 最终润色属于非阻断增强，不应让整个深度写作因润色超时失败。
-  // 30 分钟全局超时对阶段6 过于宽松（用户实测卡 20+ 分钟仍不结束）。
-  const timeoutController = new AbortController()
-  const timeoutId = setTimeout(() => timeoutController.abort(), FINAL_POLISH_TIMEOUT_MS)
-  const combinedSignal = combineAbortSignals(signal, timeoutController.signal)
-
-  let timedOut = false
-  const onTimeoutAbort = () => {
-    if (!signal?.aborted) timedOut = true
-  }
-  timeoutController.signal.addEventListener("abort", onTimeoutAbort, { once: true })
+): Promise<FinalPolishOutcome> {
+  // 最终润色属于非阻断增强。与其他阶段共用活动守卫，失败时保留已完成正文。
 
   // 安全耗时诊断：只记录模型名、provider、reasoning mode、总耗时与结果，
   // 不记录 prompt、正文、API key 或完整 endpoint。
@@ -759,6 +996,7 @@ async function runFinalPolishWithFallback(
   const diagProvider = writingConfig.provider
 
   let rawResult: string
+  let failureReason = ""
   try {
     rawResult = await collectModelText(
       writingConfig,
@@ -775,7 +1013,7 @@ async function runFinalPolishWithFallback(
         ),
       }],
       deps,
-      combinedSignal,
+      signal,
       (partial) => callbacks.onThinking?.(formatStageThinking("阶段6：简单审查与去AI味", partial)),
       {
         max_tokens: lengthSpec.maxOutputTokens,
@@ -784,6 +1022,8 @@ async function runFinalPolishWithFallback(
     )
   } catch (err) {
     const elapsedMs = Date.now() - diagStartedAt
+    const message = err instanceof Error ? err.message : String(err)
+    const timedOut = /连续无新输出|总时长兜底/.test(message)
     console.debug(
       "[deep-chapter] stage6 elapsed_ms=%d provider=%s model=%s reasoning=off result=%s timeout_ms=%d",
       elapsedMs,
@@ -794,19 +1034,14 @@ async function runFinalPolishWithFallback(
     )
     // 用户主动停止：必须向上抛出，不降级、不假装成功。
     if (signal?.aborted) {
-      clearTimeout(timeoutId)
       throw err
     }
     // 阶段6 超时 / 网络错误 / 只输出推理无正文 / 接口异常：
     // 降级保留阶段5可用正文，不让整个深度写作任务失败。
-    const reason = timedOut
-      ? `阶段6最终润色超过${Math.round(FINAL_POLISH_TIMEOUT_MS / 60000)}分钟未完成，已保留审稿/返修后的正文。`
-      : `阶段6最终润色未完成（${err instanceof Error ? err.message : String(err)}），已保留审稿/返修后的正文。`
+    const reason = `阶段6最终润色未完成（${message}），已保留审稿/返修后的正文。`
+    failureReason = reason
     callbacks.onThinking?.(formatStageThinking("阶段6：简单审查与去AI味", reason))
     rawResult = ""
-  } finally {
-    clearTimeout(timeoutId)
-    timeoutController.signal.removeEventListener("abort", onTimeoutAbort)
   }
 
   if (rawResult) {
@@ -819,7 +1054,11 @@ async function runFinalPolishWithFallback(
   }
 
   signal?.throwIfAborted()
-  return rawResult
+  return {
+    content: rawResult,
+    completed: Boolean(rawResult.trim()),
+    ...(failureReason ? { reason: failureReason } : {}),
+  }
 }
 
 function resolveCurrentChapterLengthSpec(): ChapterLengthSpec {
@@ -965,29 +1204,72 @@ export function stripThinkTagsFinal(content: string): string {
     .replace(/<\/think(?:ing)?>/gi, "")
 }
 
-async function reviewPolishedChapter(
-  finalContent: string,
-  prePolishContent: string,
-  projectPath: string,
-  chapterNumber: number | undefined,
-  deps: DeepChapterGenerationDeps,
-  signal?: AbortSignal,
-): Promise<string | null> {
+interface PostPolishReviewOutcome {
+  status: "completed" | "failed" | "skipped"
+  passed: boolean
+  mode: ChapterReviewMode
+  message: string
+  issues: NovelReviewResult[]
+}
+
+interface ReviewPolishedChapterInput {
+  finalContent: string
+  prePolishContent: string
+  projectPath: string
+  chapterNumber?: number
+  deps: DeepChapterGenerationDeps
+  signal?: AbortSignal
+  contextPack: ContextPack
+  initialReviewCompleted: boolean
+}
+
+async function reviewPolishedChapter({
+  finalContent,
+  prePolishContent,
+  projectPath,
+  chapterNumber,
+  deps,
+  signal,
+  contextPack,
+  initialReviewCompleted,
+}: ReviewPolishedChapterInput): Promise<PostPolishReviewOutcome> {
+  if (prePolishContent === finalContent) {
+    return initialReviewCompleted
+      ? { status: "skipped", passed: true, mode: "not-run", message: "通过；终稿与润色前正文相同，无新增润色差异，继承初审结果。", issues: [] }
+      : { status: "skipped", passed: false, mode: "not-run", message: "复核未执行：终稿与润色前正文相同，但前置 AI 审稿未完成，不能视为通过。", issues: [] }
+  }
   const review = deps.reviewChapterWithStatus
-  if (!review) return null
+  if (!review) {
+    return { status: "skipped", passed: false, mode: "not-run", message: "复核未执行：当前审稿接口不可用。", issues: [] }
+  }
   try {
-    const result = signal
-      ? await review(projectPath, finalContent, chapterNumber, {}, signal)
-      : await review(projectPath, finalContent, chapterNumber)
-    if (result.status === "failed") return `复核未完成：${result.reason}`
-    return result.issues.some((issue) => issue.severity === "error")
-      ? `发现 ${result.issues.filter((issue) => issue.severity === "error").length} 个一致性问题，请人工复核。`
-      : prePolishContent === finalContent
-        ? "通过；终稿与润色前正文相同，未发现新增设定或明显连续性冲突。"
-        : "通过；未发现新增设定或明显连续性冲突。"
+    const result = await review(
+      projectPath,
+      finalContent,
+      chapterNumber,
+      {},
+      signal,
+      { contextPack, scope: "polish-diff", previousContent: prePolishContent },
+    )
+    if (result.status === "failed") {
+      return { status: "failed", passed: false, mode: "full", message: `复核未完成：${result.reason}`, issues: [] }
+    }
+    const blockingCount = result.issues.filter((issue) => issue.severity === "error").length
+    const compact = result.mode === "compact"
+    return {
+      status: "completed",
+      passed: blockingCount === 0,
+      mode: compact ? "compact" : "full",
+      issues: result.issues,
+      message: blockingCount > 0
+        ? `发现 ${blockingCount} 个一致性问题，请人工复核。`
+        : compact
+          ? "通过（精简硬约束复核）；未发现新增设定或明显连续性冲突，完整分析未执行。"
+          : "通过；未发现新增设定或明显连续性冲突。",
+    }
   } catch (error) {
     if (signal?.aborted) throw error
-    return `复核未完成：${error instanceof Error ? error.message : String(error)}`
+    return { status: "failed", passed: false, mode: "full", message: `复核未完成：${error instanceof Error ? error.message : String(error)}`, issues: [] }
   }
 }
 
@@ -1004,47 +1286,92 @@ function budgetLadderFrom(maxOutputTokens: number): number[] {
     .sort((a, b) => b - a)
 }
 
-/** 单次探测结果：ok = 有可见输出；error/empty = 通道无响应。 */
-type ProbeOutcome = { ok: true } | { ok: false; detail: string }
+/**
+ * 阶段输出被输出额度截断（finishReason=length/max_tokens）后的最大自动续写轮数。
+ * 含首次请求在内整阶段 ≤4 次请求；续写携带已输出末尾上下文（CONTINUATION_TAIL_CHARS），
+ * 直到模型正常收尾。2026-11-07：长输出（大目标字数/长思考）被截断不再静默丢尾。
+ */
+const MAX_LENGTH_CONTINUATION_ROUNDS = 3
+
+/** 续写请求携带的已输出末尾上下文长度（与 complete-text 的续写格式保持一致）。 */
+const CONTINUATION_TAIL_CHARS = 6000
+
+/** 输出额度截断的 finishReason 形态：OpenAI 兼容 "length"、Anthropic "max_tokens"。 */
+function isLengthCutoff(finishReason?: string): boolean {
+  return /^(length|max_tokens)$/i.test(finishReason ?? "")
+}
+
+/** 探测只确认通道可达；思考输出不代表正文或章节阶段已完成。 */
+type ProbeOutcome = { ok: true; reasoningOnly?: boolean; budgetLimited?: boolean } | { ok: false; detail: string }
 
 async function probeWritingChannelOnce(
   config: LlmConfig,
   deps: DeepChapterGenerationDeps,
   signal: AbortSignal | undefined,
 ): Promise<ProbeOutcome> {
+  // 探测条件与「设置→小说→测试模型」对齐（2026-11-19）：
+  //  - 输出额度 8192（同日二次上调：max_tokens 只是上限不是花费——收到首个正文/思考
+  //    即中止请求，上调不增加实际用量；4096 曾对齐设置页测试条件并实测 M3.1 通过，
+  //    再留一倍思考余量防"琐碎提示也长思考"的模型。正式写作额度更高：阶段 12000 起步、
+  //    审稿 16384、NIM GLM 32768，见 resolveGenerationBudget 与各阶段调用）。
+  //  - 等待 95 秒：NIM 免费通道冷启动常需 30~90 秒，20 秒会把"慢但可用"误判为失败。
+  //  - temperature 0.6 与任务模型测试一致（NIM 上 <0.01 本就会被改写为 0.6）。
+  // 收到首个正文或思考即提前结束；思考输出不代表正文或章节阶段已完成。
+  const probeTimeoutMs = 95_000
+  const probeBudget = resolveGenerationBudget(config, 8192).initial
   const timeoutController = new AbortController()
-  const timeoutId = setTimeout(() => timeoutController.abort(), 20_000)
+  const timeoutId = setTimeout(() => timeoutController.abort(), probeTimeoutMs)
   let streamError: Error | null = null
   let gotContent = false
+  let gotReasoning = false
+  let finishReason: string | undefined
   try {
     await deps.streamChat(
       config,
       [{ role: "user", content: "连接测试，请只回复两个字母：OK" }],
       {
         onToken: (token) => {
-          if (token.trim()) gotContent = true
+          if (token.trim()) {
+            gotContent = true
+            timeoutController.abort()
+          }
         },
-        onDone: () => {},
+        onReasoningToken: (token) => {
+          if (token.trim()) {
+            gotReasoning = true
+            timeoutController.abort()
+          }
+        },
+        onDone: (info) => { finishReason = info?.finishReason },
         onError: (error) => {
           streamError = error
         },
       },
       combineAbortSignals(signal, timeoutController.signal),
-      // 与设置页「测试模型」保持一致（temperature 0），减少探测与实际请求的变量差异。
-      { max_tokens: 256, temperature: 0, reasoning: { mode: "off" } },
+      { max_tokens: probeBudget, temperature: 0.6, reasoning: config.reasoning ?? { mode: "auto" } },
     )
+  } catch (error) {
+    if (signal?.aborted) throw error
+    streamError = error instanceof Error ? error : new Error(String(error))
   } finally {
     clearTimeout(timeoutId)
   }
   assertNotAborted(signal)
   const probeError = streamError as Error | null
+  if (gotContent || gotReasoning || isReasoningOnlyResponseError(probeError)) {
+    return { ok: true, reasoningOnly: !gotContent }
+  }
+  // 小探测额度用尽说明服务已经响应，不能把它当作正式任务无法产出正文的证据。
+  if (!probeError && isLengthCutoff(finishReason)) return { ok: true, budgetLimited: true }
   if (probeError) return { ok: false, detail: probeError.message }
-  if (!gotContent) return { ok: false, detail: "服务返回了空响应（无任何可见输出）" }
-  return { ok: true }
+  return {
+    ok: false,
+    detail: `未收到有效正文或思考（已等待 ${Math.round(probeTimeoutMs / 1000)} 秒、输出额度 ${probeBudget} token），暂不能确认通道可达`,
+  }
 }
 
 /**
- * 深度生成前的写作通道健康探测：发 ≤256 token 的最小请求，最多尝试 3 次。
+ * 深度生成前的联通性探测：最小请求收到首个正文或思考即结束，最多尝试 3 次。
  *
  * 目的：通道持续挂死/空响应时**在阶段2之前就中止**，不让用户白等几分钟才发现失败。
  * 但中转站（如 hcnsec）存在**瞬时波动**——单次失败不代表通道不可用（2026-11-02 实测：
@@ -1062,6 +1389,11 @@ async function probeWritingChannel(
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const outcome = await probeWritingChannelOnce(config, deps, signal)
     if (outcome.ok) {
+      if (outcome.reasoningOnly) {
+        callbacks?.onThinking?.(formatStageThinking("通道探测", "已收到思考输出，通道可达。探测不代表正文已生成，将由正式阶段验证结果。"))
+      } else if (outcome.budgetLimited) {
+        callbacks?.onThinking?.(formatStageThinking("通道探测", "小探测请求因输出额度结束，服务已有响应。将使用正式工作额度验证正文，不把探测结果当作章节产物。"))
+      }
       if (attempt > 1) {
         callbacks?.onThinking?.(formatStageThinking("通道探测", `第 ${attempt} 次探测通过（前 ${attempt - 1} 次为通道瞬时波动）。`))
       }
@@ -1080,8 +1412,7 @@ async function probeWritingChannel(
   }
   throw new Error(
     `写作通道探测失败（已连续重试 ${maxAttempts} 次）：${lastDetail}。为避免整章白等，本次深度生成未开始。`
-    + `这通常被判定为服务瞬时波动或通道故障——可直接点「重新生成」再试一次，`
-    + `或检查「设置→小说→写作模型」的服务状态；若长期如此，请更换稳定模型（推荐 DeepSeek-V4.1-Flash）。`,
+    + `目前无法确认服务响应，请检查网络、接口地址和「设置→小说→写作模型」的服务状态后，用当前配置重试。`,
   )
 }
 
@@ -1094,8 +1425,9 @@ async function probeWritingChannel(
  * - 超时/网络错误/reasoning-only/接口异常一律降级，返回 partial；
  * - console.debug 输出诊断（provider/model/reasoning/ms/result，不含 prompt/正文/key）。
  *
- * 返回值 { content, degradeReason, emptyVisible? }：
- *   - 成功：content 为模型输出，degradeReason 为 null。
+ * 返回值 { content, degradeReason, emptyVisible?, finishReason? }：
+ *   - 成功：content 为模型输出，degradeReason 为 null；finishReason 为 provider 末段
+ *     stop 信号（"stop"/"length"…，仅流正常结束时携带），供外层判断截断续写。
  *   - 降级：content 为已收到 partial（可能为空），degradeReason 为中文说明；
  *     emptyVisible=true 表示服务端"正常结束"但可见正文 0 字（空响应）。
  */
@@ -1109,18 +1441,33 @@ async function collectModelTextAttemptWithStageGuard(
   timeoutMs: number,
   stageName: string,
   budgetOverride?: number,
-): Promise<{ content: string; degradeReason: string | null; emptyVisible?: boolean }> {
+): Promise<{ content: string; degradeReason: string | null; emptyVisible?: boolean; reasoningOnly?: boolean; finishReason?: string; outputBudget?: number }> {
   assertNotAborted(signal)
 
-  // 阶段级独立超时 controller，与用户 cancel signal 合并。
+  // 阶段时限用于检测连续停滞，正文和思考都是活动；另保留单次请求总时长兜底。
   const timeoutController = new AbortController()
-  const timeoutId = setTimeout(() => timeoutController.abort(), timeoutMs)
   let timedOut = false
+  let timeoutKind: "stall" | "total" = "stall"
+  const expire = (kind: "stall" | "total") => {
+    if (signal?.aborted || timeoutController.signal.aborted) return
+    timeoutKind = kind
+    timeoutController.abort()
+  }
+  let timeoutId = setTimeout(() => expire("stall"), timeoutMs)
+  const totalTimeoutId = setTimeout(() => expire("total"), DEFAULT_LLM_REQUEST_TIMEOUT_MS)
   const onTimeoutAbort = () => {
     if (!signal?.aborted) timedOut = true
   }
   timeoutController.signal.addEventListener("abort", onTimeoutAbort, { once: true })
   const combinedSignal = combineAbortSignals(signal, timeoutController.signal)
+  const noteActivity = (length: number) => {
+    if (length === 0 || combinedSignal?.aborted) return
+    clearTimeout(timeoutId)
+    timeoutId = setTimeout(() => expire("stall"), timeoutMs)
+  }
+  const timeoutReason = () => timeoutKind === "total"
+    ? `阶段${stageName}达到${Math.round(DEFAULT_LLM_REQUEST_TIMEOUT_MS / 60000)}分钟总时长兜底，已保留已生成内容。`
+    : `阶段${stageName}连续无新输出超过${Math.round(timeoutMs / 60000)}分钟（含思考），已保留已生成内容。`
 
   const reasoningMode = requestOverrides.reasoning?.mode ?? "auto"
   const diagStartedAt = Date.now()
@@ -1130,6 +1477,11 @@ async function collectModelTextAttemptWithStageGuard(
   let content = ""
   let streamError: Error | null = null
   let cutoffReason: string | null = null
+  let finishReason: string | undefined
+  let reasoningChars = 0
+  let lastReasoningProgressAt = -Infinity
+  let inlineThinkingSeen = false
+  let rawTagTail = ""
   const stripper = new ThinkTagStripper()
   const streamController = new AbortController()
   const innerSignal = combineAbortSignals(combinedSignal, streamController.signal)
@@ -1149,6 +1501,10 @@ async function collectModelTextAttemptWithStageGuard(
             stopStream(USER_ABORT_MESSAGE)
             return
           }
+          noteActivity(token.length)
+          const tagScan = rawTagTail + token
+          inlineThinkingSeen = inlineThinkingSeen || /<think(?:ing)?>/i.test(tagScan)
+          rawTagTail = tagScan.slice(-16)
           content += stripper.push(token)
           const loopStart = findRepeatedTailStart(content)
           if (loopStart !== null) {
@@ -1157,9 +1513,24 @@ async function collectModelTextAttemptWithStageGuard(
             stopStream("检测到模型重复输出，已自动停止重复内容。")
             return
           }
-          onUpdate?.(content)
+          if (inlineThinkingSeen && !content.trim()) {
+            if (Date.now() - lastReasoningProgressAt >= 30_000) {
+              lastReasoningProgressAt = Date.now()
+              onUpdate?.("（模型仍在思考（内联思考通道），尚未返回可见正文。）")
+            }
+          } else {
+            onUpdate?.(content)
+          }
         },
-        onDone: () => {},
+        onReasoningToken: (token) => {
+          noteActivity(token.length)
+          reasoningChars += token.length
+          if (token.length > 0 && Date.now() - lastReasoningProgressAt >= 30_000) {
+            lastReasoningProgressAt = Date.now()
+            onUpdate?.(`${content}${content ? "\n\n" : ""}（模型仍在思考，已接收 ${reasoningChars} 字符思考；${content ? "已有部分正文" : "尚未返回正文"}。）`)
+          }
+        },
+        onDone: (info) => { finishReason = info?.finishReason },
         onError: (error) => {
           streamError = error
         },
@@ -1184,30 +1555,49 @@ async function collectModelTextAttemptWithStageGuard(
       timeoutController.signal.removeEventListener("abort", onTimeoutAbort)
       throw err
     }
-    // 降级：超时 / 网络错误 / reasoning-only / 接口异常
+    if (!timedOut && !content.trim() && isReasoningOnlyResponseError(err)) {
+      return {
+        content: "",
+        degradeReason: `阶段${stageName}模型请求已结束，只返回思考而没有正文。`,
+        emptyVisible: true,
+        reasoningOnly: true,
+        finishReason: err.finishReason,
+        outputBudget: err.outputBudget,
+      }
+    }
+    // 降级：超时 / 网络错误 / 接口异常
     const reason = timedOut
-      ? `阶段${stageName}超过${Math.round(timeoutMs / 60000)}分钟未完成，已保留已生成内容。`
+      ? timeoutReason()
       : `阶段${stageName}未完成（${err instanceof Error ? err.message : String(err)}），已保留已生成内容。`
     content = stripThinkTagsFinal(content + stripper.flush())
     onUpdate?.(`${content.trim()}\n\n（${reason}）`)
     return { content: content.trim(), degradeReason: reason }
   } finally {
     clearTimeout(timeoutId)
+    clearTimeout(totalTimeoutId)
     timeoutController.signal.removeEventListener("abort", onTimeoutAbort)
   }
 
   if (signal?.aborted) {
     throw new Error(USER_ABORT_MESSAGE)
   }
+  // 底层取消可能只回传 onDone；不能因此把停滞后的半成品标为正常完成。
+  if (timedOut) {
+    content = stripThinkTagsFinal(content + stripper.flush())
+    const reason = timeoutReason()
+    onUpdate?.(`${content.trim()}\n\n（${reason}）`)
+    return { content: content.trim(), degradeReason: reason }
+  }
   const reportedStreamError = streamError as Error | null
   if (reportedStreamError && !(cutoffReason && isRequestCancelledError(reportedStreamError))) {
     // 仍降级（不抛）：超时以外的流错误也保留 partial
     if (signal?.aborted) throw reportedStreamError
-    // llm-client 对「有思考无正文」主动抛诊断错误（思考耗尽输出预算，或端点不支持
-    // 关闭思考——NVIDIA NIM 上的 GLM 会丢弃 thinking 参数，2026-11-02 实测）。这本质
-    // 是空响应（正文 0 字），归入 emptyVisible 让外层自动重试一次，而不是走流错误
-    // 降级绕过重试。
-    if (!content.trim() && /no actual response content/i.test(reportedStreamError.message)) {
+    // 无正文时仍须区分只返回思考与首字响应超时；保留结束信号供外层选择恢复策略。
+    const reasoningError = isReasoningOnlyResponseError(reportedStreamError) ? reportedStreamError : null
+    if (!content.trim() && (
+      reasoningError
+      || /首字响应超时/.test(reportedStreamError.message)
+    )) {
       console.debug(
         "[deep-chapter] stage=%s elapsed_ms=%d provider=%s model=%s reasoning=%s result=%s timeout_ms=%d",
         stageName, Date.now() - diagStartedAt, diagProvider, diagModel, reasoningMode,
@@ -1215,8 +1605,11 @@ async function collectModelTextAttemptWithStageGuard(
       )
       return {
         content: "",
-        degradeReason: `阶段${stageName}模型只输出了思考内容、没有正文（思考耗尽输出预算，或该端点不支持关闭思考）。`,
+        degradeReason: `阶段${stageName}${reasoningError ? "模型请求已结束，只返回思考而没有正文" : "首字响应超时，没有收到可见内容"}。`,
         emptyVisible: true,
+        reasoningOnly: Boolean(reasoningError),
+        finishReason: reasoningError?.finishReason ?? finishReason,
+        outputBudget: reasoningError?.outputBudget,
       }
     }
     console.debug(
@@ -1224,8 +1617,8 @@ async function collectModelTextAttemptWithStageGuard(
       stageName, Date.now() - diagStartedAt, diagProvider, diagModel, reasoningMode,
       timedOut ? "timeout" : "error", timeoutMs,
     )
-const reason = timedOut
-      ? `阶段${stageName}超过${Math.round(timeoutMs / 60000)}分钟未完成，已保留已生成内容。`
+    const reason = timedOut
+      ? timeoutReason()
       : `阶段${stageName}未完成（${reportedStreamError.message}），已保留已生成内容。`
     content = stripThinkTagsFinal(content + stripper.flush())
     onUpdate?.(`${content.trim()}\n\n（${reason}）`)
@@ -1236,9 +1629,7 @@ const reason = timedOut
     stageName, Date.now() - diagStartedAt, diagProvider, diagModel, reasoningMode,
   )
   content = stripThinkTagsFinal(content + stripper.flush())
-  // 流"正常结束"但剥掉思考后没有任何可见输出。实测主因不是思考：NIM/第三方中转
-  // 偶发返回 200 空流（服务端故障，2026-11-02），思考耗尽预算只是次要可能。
-  // 不能当成功返回——否则任务书空转进阶段3、正文 0 字被标 ✅ 一路走到"完成"。
+  // 流正常结束但没有结果也不能视为成功；内联思考与真正空流分别走不同恢复策略。
   if (!content.trim()) {
     console.debug(
       "[deep-chapter] stage=%s elapsed_ms=%d provider=%s model=%s reasoning=%s result=empty_visible",
@@ -1248,21 +1639,24 @@ const reason = timedOut
       content: "",
       degradeReason: `阶段${stageName}模型服务返回了空响应（可见正文 0 字）。`,
       emptyVisible: true,
+      reasoningOnly: reasoningChars > 0 || inlineThinkingSeen,
+      finishReason,
     }
   }
   if (cutoffReason) {
     onUpdate?.(`${content.trim()}\n\n（${cutoffReason}）`)
   }
-  return { content: content.trim(), degradeReason: null }
+  return { content: content.trim(), degradeReason: null, finishReason }
 }
 
 /**
- * 带空响应自动重试的阶段守卫。
+ * 带空响应自动重试与截断续写的阶段守卫。
  *
- * NIM / 第三方中转偶发返回 200 空流（服务端故障，正文 0 字但流"正常结束"，2026-11-02
- * 实测），单次重发常可恢复。零可见输出（emptyVisible）时自动重试一次；两次都空则
- * 返回明确指向通道问题的中文说明，由各阶段现有兜底接管（任务书→简化兜底、初稿→报错、
- * 扩写→登记阻断项）。超时/流错误不重试（阶段超时预算不变，避免等待时间翻倍）。
+ * - 无正文自动重试一次：只返回思考或额度截断时保持思考设置并增加结果余量；
+ *   真正空流保留既有通道降档策略，特定 NIM GLM 保留已知工作额度。
+ * - 输出额度截断携带已输出末尾续写，最多 MAX_LENGTH_CONTINUATION_ROUNDS 轮；
+ *   另计至多一次初始空响应重试，失败时保留已完成产物。
+ * - 发生停滞、总时长兜底或流错误时保留半成品，不用无限重试延长等待。
  */
 async function collectModelTextWithStageGuard(
   config: LlmConfig,
@@ -1274,34 +1668,83 @@ async function collectModelTextWithStageGuard(
   timeoutMs: number,
   stageName: string,
   budgetLadder?: number[],
-): Promise<{ content: string; degradeReason: string | null; usedBudget?: number }> {
+  retryOnEmpty = true,
+): Promise<{ content: string; degradeReason: string | null; usedBudget?: number; finishReason?: string }> {
   const ladder = budgetLadder && budgetLadder.length > 0 ? budgetLadder : undefined
   const firstBudget = ladder?.[0]
-  const first = await collectModelTextAttemptWithStageGuard(
-    config, messages, deps, signal, onUpdate, requestOverrides, timeoutMs, stageName, firstBudget,
+  let activeBudget = firstBudget
+  let result = await collectModelTextAttemptWithStageGuard(
+    config, messages, deps, signal, onUpdate, requestOverrides, timeoutMs, stageName, activeBudget,
   )
-  if (!first.emptyVisible || signal?.aborted) return { ...first, usedBudget: firstBudget }
-
-  // 空响应自动重试，同时把 max_tokens 降一档（如 16000→8192）：hcnsec/NIM 等通道
-  // 对大预算请求不稳定，降档能显著提高第二次成功的概率。
-  const retryBudget = ladder && ladder.length > 1 ? ladder[1] : undefined
-  if (retryBudget !== undefined && retryBudget !== firstBudget) {
-    onUpdate?.(`（阶段${stageName}模型服务返回了空响应，自动重试一次；输出预算降档 ${firstBudget} → ${retryBudget}，避开通道对大预算的不稳定区…）`)
-  } else {
-    onUpdate?.(`（阶段${stageName}模型服务返回了空响应，自动重试一次…）`)
+  // 最终润色已有完整正文可回退，空响应不重复推理；仍共用活动与截断守卫。
+  if (result.emptyVisible && !retryOnEmpty) {
+    return { content: result.content, degradeReason: result.degradeReason, usedBudget: activeBudget }
   }
-  const second = await collectModelTextAttemptWithStageGuard(
-    config, messages, deps, signal, onUpdate, requestOverrides, timeoutMs, stageName, retryBudget,
-  )
-  const usedBudget = retryBudget ?? firstBudget
-  if (second.emptyVisible) {
-    return {
-      content: second.content,
-      degradeReason: `阶段${stageName}模型服务两次返回空响应（正文 0 字）。常见原因：写作通道不稳定（如 NVIDIA NIM 当前故障），或该模型的思考无法通过参数关闭（NIM 上的 GLM 会丢弃 thinking 参数，思考吃满输出预算）。请检查「设置→小说→写作模型」的服务状态；推荐改用支持思考开关的模型（如 DeepSeek-V4.1-Flash，已实测 thinking:disabled 生效）。`,
-      usedBudget,
+
+  // 空响应自动重试（单次）。普通通道同时把 max_tokens 降一档（如 16000→8192）：
+  // hcnsec/NIM 等通道对大预算请求不稳定，降档能显著提高第二次成功的概率。
+  // 与模型名无关：思考-only/length 截断走增额（nextReasoningOutputBudget），真空响应走降档。
+  if (result.emptyVisible && !signal?.aborted) {
+    const needsResultRoom = result.reasoningOnly || isLengthCutoff(result.finishReason)
+    const retryBudget = needsResultRoom
+      ? nextReasoningOutputBudget(config, activeBudget ?? requestOverrides.max_tokens ?? 8192, result.outputBudget)
+      : !ladder || ladder.length < 2 ? activeBudget : ladder[1]
+    if (needsResultRoom) {
+      onUpdate?.(`（阶段${stageName}未返回可见结果，保持思考设置并增加结果余量后重试；输出额度 ${activeBudget} → ${retryBudget}，结束信号：${result.finishReason || "服务未提供"}…）`)
+    } else if (retryBudget !== activeBudget) {
+      onUpdate?.(`（阶段${stageName}模型服务返回了空响应，自动重试一次；输出预算降档 ${activeBudget} → ${retryBudget}，避开通道对大预算的不稳定区…）`)
+    } else {
+      onUpdate?.(`（阶段${stageName}模型服务返回了空响应，自动重试一次…）`)
+    }
+    activeBudget = retryBudget
+    result = await collectModelTextAttemptWithStageGuard(
+      config, messages, deps, signal, onUpdate, requestOverrides, timeoutMs, stageName, retryBudget,
+    )
+    if (result.emptyVisible) {
+      return {
+        content: result.content,
+        degradeReason: `阶段${stageName}模型服务两次返回空响应（正文 0 字；本次输出额度 ${activeBudget} token，结束信号：${result.finishReason || "服务未提供"}）。已停止自动重试并保留已完成阶段；没有正文不能视为生成成功，也不能把失败思考当作正文。`,
+        usedBudget: activeBudget,
+      }
     }
   }
-  return { content: second.content, degradeReason: second.degradeReason, usedBudget }
+
+  // 输出额度截断（finishReason=length/max_tokens）续写：任务没写完而是额度用完时，
+  // 携带已输出末尾上下文继续生成，最多 MAX_LENGTH_CONTINUATION_ROUNDS 轮。续写沿用
+  // 当前预算——空响应降档只针对空响应场景，不在这里叠加。
+  let text = result.content
+  let degradeReason = result.degradeReason
+  let finishReason = result.finishReason
+  for (let round = 1; round <= MAX_LENGTH_CONTINUATION_ROUNDS && isLengthCutoff(finishReason); round++) {
+    onUpdate?.(`（阶段${stageName}输出因额度截断，自动续写第 ${round} 轮…）`)
+    const continuation = await collectModelTextAttemptWithStageGuard(
+      config,
+      [
+        ...messages,
+        {
+          role: "user" as const,
+          content: `上一次输出因额度停止。只接续未完成的内容，不复述，不解释，不重新输出开头。以下是已输出的末尾：\n${text.slice(-CONTINUATION_TAIL_CHARS)}`,
+        },
+      ],
+      deps,
+      signal,
+      onUpdate ? (partial) => onUpdate(`${text}${partial}`) : undefined,
+      requestOverrides,
+      timeoutMs,
+      stageName,
+      activeBudget,
+    )
+    if (continuation.emptyVisible || !continuation.content.trim()) {
+      // 续写轮失败：主段内容完整可用，保留并停止续写（不空转）。
+      console.warn(`[deep-chapter] 阶段${stageName}续写第 ${round} 轮未获得内容，保留已生成内容（${text.length} 字符）。`)
+      break
+    }
+    text += continuation.content
+    degradeReason = continuation.degradeReason ?? degradeReason
+    finishReason = continuation.finishReason
+  }
+
+  return { content: text, degradeReason, usedBudget: activeBudget, finishReason }
 }
 
 async function collectModelText(
@@ -1312,58 +1755,34 @@ async function collectModelText(
   onUpdate?: (content: string) => void,
   requestOverrides?: RequestOverrides,
 ): Promise<string> {
-  let content = ""
-  let streamError: Error | null = null
-  let cutoffReason: string | null = null
-  const stripper = new ThinkTagStripper()
-  const streamController = new AbortController()
-  const combinedSignal = combineAbortSignals(signal, streamController.signal)
-  const stopStream = (reason: string) => {
-    if (cutoffReason) return
-    cutoffReason = reason
-    streamController.abort()
-  }
-
   assertNotAborted(signal)
-
-  await deps.streamChat(
+  const result = await collectModelTextWithStageGuard(
     config,
     messages,
-    {
-      onToken: (token) => {
-        if (signal?.aborted) {
-          stopStream(USER_ABORT_MESSAGE)
-          return
-        }
-        content += stripper.push(token)
-        const loopStart = findRepeatedTailStart(content)
-        if (loopStart !== null) {
-          content = content.slice(0, loopStart).trimEnd()
-          onUpdate?.(`${content}\n\n（已检测到模型重复输出，已自动停止重复内容。）`)
-          stopStream("检测到模型重复输出，已自动停止重复内容。")
-          return
-        }
-        onUpdate?.(content)
-      },
-      onDone: () => {},
-      onError: (error) => {
-        streamError = error
-      },
-    },
-    combinedSignal,
+    deps,
+    signal,
+    onUpdate,
     {
       ...requestOverrides,
       reasoning: requestOverrides?.reasoning ?? resolveUserVisibleReasoning(config.reasoning),
     },
+    FINAL_POLISH_TIMEOUT_MS,
+    "6最终润色",
+    budgetLadderFrom(resolveGenerationBudget(config, requestOverrides?.max_tokens).initial),
+    false,
   )
-
-  if (signal?.aborted) throw new Error(USER_ABORT_MESSAGE)
-  if (streamError && !(cutoffReason && isRequestCancelledError(streamError))) throw streamError
-  content = stripThinkTagsFinal(content + stripper.flush())
-  if (cutoffReason) {
-    onUpdate?.(`${content.trim()}\n\n（${cutoffReason}）`)
+  assertNotAborted(signal)
+  if (result.degradeReason) throw new Error(result.degradeReason)
+  // 润色截断守卫（2026-11-19 实测回归）：M3.1 这类始终思考的模型不执行 reasoning off，
+  // 思考+润色共享输出额度时 length 截断且续写轮未补全 → 终稿结尾丢失（4031 字却缺了
+  // 最后两句还标"达标"）。此时抛错让 runFinalPolishWithFallback 回退采用润色前正文，
+  // 不把断尾当成功交付。仅阶段6走此路径；阶段3 的截断行为由外层断点续写引擎负责。
+  if (isLengthCutoff(result.finishReason) && result.content.trim()) {
+    throw new Error(
+      `阶段6最终润色输出因额度截断（结束信号：${result.finishReason}）且自动续写未补全，结尾可能缺失；已回退采用润色前正文。`,
+    )
   }
-  return content.trim()
+  return result.content
 }
 
 function countChapterChars(content: string): number {
@@ -1525,15 +1944,47 @@ function extractOutlineChapterTitle(outline: string, chapterNumber?: number): st
 }
 
 function ensureChapterHeading(content: string, taskBrief: string, chapterNumber?: number): string {
-  const existingHeading = extractChapterHeading(content)
-  if (existingHeading) return content.trim()
+  const cleanedContent = stripTitleRuleNoteFromContent(content)
+  const existingHeading = extractChapterHeading(cleanedContent)
+  if (existingHeading) return cleanedContent.trim()
   const title = extractTaskBriefTitle(taskBrief)
-  if (!title || !chapterNumber) return content.trim()
-  const normalized = content.trim()
+  if (!title || !chapterNumber) return cleanedContent.trim()
+  const normalized = cleanedContent.trim()
   const bareHeading = normalized.match(/^#{1,6}\s*第\s*\d+\s*章\s*(?:\n+|$)/)
   const heading = `# 第${chapterNumber}章 ${title}`
   if (bareHeading) return `${heading}\n\n${normalized.slice(bareHeading[0].length).trimStart()}`.trim()
   return `${heading}\n\n${normalized}`
+}
+
+/**
+ * 拆出 nextContent 开头连续的章节标题行（允许中间空行）。
+ * 2026-11-19 实测：润色模型会把章节标题重复输出两次，旧逻辑只替换第一个标题行，
+ * 第二个残留 → 终稿双标题。此辅助把所有前导标题行摘出来，由调用方决定保留哪个。
+ */
+function splitLeadingChapterHeadings(nextContent: string): {
+  headings: string[]
+  rest: string
+} {
+  const text = nextContent.replace(/\r\n?/g, "\n").trim()
+  const lines = text.split("\n")
+  const headingRe = /^#{1,6}\s*第\s*\d+\s*章/
+  const headings: string[] = []
+  let idx = 0
+  while (idx < lines.length) {
+    const line = lines[idx]!.trim()
+    if (headingRe.test(line)) {
+      headings.push(line)
+      idx += 1
+      continue
+    }
+    if (line === "" && headings.length > 0) {
+      idx += 1
+      continue
+    }
+    break
+  }
+  if (headings.length === 0) return { headings, rest: text }
+  return { headings, rest: lines.slice(idx).join("\n").trim() }
 }
 
 function preserveChapterHeading(
@@ -1542,17 +1993,107 @@ function preserveChapterHeading(
   taskBrief = "",
   chapterNumber?: number,
 ): string {
+  const cleanedSource = stripTitleRuleNoteFromContent(sourceContent)
+  const cleanedNext = stripTitleRuleNoteFromContent(nextContent)
   const taskBriefTitle = extractTaskBriefTitle(taskBrief)
-  const sourceHeading = extractChapterHeading(sourceContent)
+  const sourceHeading = extractChapterHeading(cleanedSource)
     ?? (taskBriefTitle && chapterNumber ? `# 第${chapterNumber}章 ${taskBriefTitle}` : null)
-  if (!sourceHeading) return nextContent
 
-  const normalized = nextContent.trim()
-  const existingHeading = normalized.match(/^#{1,6}\s*第\s*\d+\s*章[^\n]*$/)
-  if (existingHeading) {
-    return `${sourceHeading}${normalized.slice(existingHeading[0].length)}`.trim()
+  const { headings, rest } = splitLeadingChapterHeadings(cleanedNext)
+  // 模型输出没有前导标题：原样返回（source 存在时才前置）
+  if (headings.length === 0) {
+    return sourceHeading ? `${sourceHeading}\n\n${cleanedNext.trim()}` : cleanedNext
   }
-  return `${sourceHeading}\n\n${normalized}`
+  // 有标题：无论模型输出了几个，最终只保留一个——
+  // source 有标题（或可从任务书推出）→ 用 source 替换；否则保留模型的第一个。
+  const keptHeading = sourceHeading ?? headings[0]!
+  return rest ? `${keptHeading}\n\n${rest}` : keptHeading
+}
+
+function extractAnyMeaningfulHeadingTitle(content: string): string | null {
+  const heading = content.trim().match(/^#{1,6}\s*(.+?)\s*(?:\r?\n|$)/)?.[1]?.trim()
+  if (!heading || isPlaceholderChapterTitle(heading)) return null
+  const title = heading.replace(/^第\s*\d+\s*章\s*/, "").trim()
+  return title && !isPlaceholderChapterTitle(title) ? title : null
+}
+
+function replaceLeadingHeadingWithChapterTitle(content: string, chapterNumber: number, title: string): string {
+  const normalized = content.trim()
+  const nextHeading = `# 第${chapterNumber}章 ${title}`
+  const firstHeading = normalized.match(/^#{1,6}\s*.+?(?:\r?\n|$)/)
+  if (!firstHeading) return `${nextHeading}\n\n${normalized}`
+  return `${nextHeading}\n\n${normalized.slice(firstHeading[0].length).trimStart()}`
+}
+
+async function applyChapterTitleWorkflow(
+  finalContent: string,
+  taskBrief: string,
+  contextPack: ContextPack,
+  input: DeepChapterGenerationInput,
+  writingConfig: LlmConfig,
+  callbacks: DeepChapterGenerationCallbacks,
+  deps: DeepChapterGenerationDeps,
+  signal: AbortSignal | undefined,
+): Promise<{ content: string; info: ChapterTitleInfo }> {
+  const userTitle = extractUserSpecifiedChapterTitle(input.userRequest)
+  const storedTitle = input.chapterNumber ? await loadStoredChapterTitle(input.projectPath, input.chapterNumber) : null
+  const existingTitle = input.resumeCheckpoint ? extractAnyMeaningfulHeadingTitle(finalContent) : null
+  const outlineTitle = extractOutlineChapterTitle(contextPack.outline, input.chapterNumber)
+  let title: string | null = null
+  let source: ChapterTitleInfo["source"] = "fallback"
+  let candidates: string[] = []
+
+  if (userTitle) {
+    title = userTitle
+    source = "user"
+  } else if (storedTitle) {
+    title = storedTitle
+    source = "existing"
+  } else if (outlineTitle) {
+    title = outlineTitle
+    source = "outline"
+  } else if (existingTitle) {
+    title = existingTitle
+    source = "existing"
+  } else if (deps.generateChapterTitles && input.chapterNumber) {
+    callbacks.onThinking?.(formatStageThinking("阶段6·章节命名", "正在为当前章节生成候选名称；命名失败不会影响正文。"))
+    const existingTitles = await listMeaningfulChapterTitles(input.projectPath, input.chapterNumber)
+    candidates = await deps.generateChapterTitles({
+      llmConfig: writingConfig,
+      chapterNumber: input.chapterNumber,
+      finalContent,
+      taskBrief,
+      contextPack,
+      existingTitles,
+      streamChat: deps.streamChat,
+      signal,
+    })
+    title = candidates[0] ?? null
+    source = title ? "generated" : "fallback"
+    callbacks.onThinking?.(formatStageThinking(
+      "阶段6·章节命名",
+      title
+        ? `已选定章节名称：${title}\n候选：${candidates.join(" / ")}`
+        : "自动命名未完成，保留裸章号；正文不受影响，可稍后手动填写。",
+    ))
+  }
+
+  const info: ChapterTitleInfo = {
+    title,
+    source,
+    candidates: title ? candidates.length > 0 ? candidates : [title] : [],
+  }
+  if (!title || !input.chapterNumber) return { content: finalContent, info }
+  if (existingTitle) {
+    return title === existingTitle
+      ? { content: finalContent, info }
+      : { content: replaceLeadingHeadingWithChapterTitle(finalContent, input.chapterNumber, title), info }
+  }
+  // 章纲/正式标题只负责锁定，不强行插入到原本无标题的正文；只有明确命名或占位章自动命名才新增标题。
+  if (source === "user" || source === "generated") {
+    return { content: replaceLeadingHeadingWithChapterTitle(finalContent, input.chapterNumber, title), info }
+  }
+  return { content: finalContent, info }
 }
 
 function buildFallbackTaskBrief(
@@ -1577,18 +2118,18 @@ function buildFallbackTaskBrief(
   ].filter(Boolean).join("\n")
 }
 
-function formatReviewThinking(reviewResults: NovelReviewResult[]): string {
-  if (reviewResults.length === 0) {
-    return formatStageThinking("阶段4：AI审稿", "未发现阻断问题。")
+function formatReviewThinking(reviewResults: NovelReviewResult[], reviewCompleted: boolean): string {
+  if (!reviewCompleted) {
+    return "未获得有效审稿结论；空结果不代表无阻断问题。"
   }
-  return formatStageThinking(
-    "阶段4：AI审稿",
-    [
-      `发现 ${reviewResults.length} 个问题，其中阻断问题 ${reviewResults.filter((item) => item.severity === "error").length} 个。`,
-      "",
-      formatReviewIssueList(reviewResults),
-    ].join("\n"),
-  )
+  if (reviewResults.length === 0) {
+    return "审稿完成，未发现阻断问题。"
+  }
+  return [
+    `发现 ${reviewResults.length} 个问题，其中阻断问题 ${reviewResults.filter((item) => item.severity === "error").length} 个。`,
+    "",
+    formatReviewIssueList(reviewResults),
+  ].join("\n")
 }
 
 function formatStageThinking(title: string, content: string): string {

@@ -10,7 +10,7 @@ import { isTauri } from "@/lib/platform"
 import { importAnalyzedMaterials, importRawMaterials, collectRawMaterialFiles } from "@/lib/novel/material-import"
 import type { MaterialImportResult, MaterialTargetType } from "@/lib/novel/material-import"
 import { analyzeMaterials, consolidateAnalyzedItems } from "@/lib/novel/material-analyze"
-import type { MaterialAnalysisError, MaterialAnalysisItem } from "@/lib/novel/material-analyze"
+import type { MaterialAnalysisError, MaterialAnalysisItem, MaterialImportMode } from "@/lib/novel/material-analyze"
 import { normalizePath } from "@/lib/path-utils"
 import { getNovelTaskLlmConfig } from "@/lib/novel/model-resolver"
 import { saveNovelConfig } from "@/lib/project-store"
@@ -31,8 +31,11 @@ const TARGET_TYPE_LABELS: Record<MaterialTargetType, string> = {
   location: "地点设定",
   story_outline: "总大纲",
   volume_outline: "分卷大纲",
+  act_outline: "幕级大纲",
+  writing_method: "创作方法",
   project_soul: "项目灵魂",
   unknown: "未分类导入",
+  custom: "自定义类目",
 }
 
 const OUTLINE_FOLDER_LABELS: Record<string, string> = {
@@ -44,6 +47,8 @@ const OUTLINE_FOLDER_LABELS: Record<string, string> = {
   "地点设定": "地点设定",
   "总大纲": "总大纲",
   "分卷大纲": "分卷大纲",
+  "幕级大纲": "幕级大纲",
+  "创作方法": "创作方法",
   "项目灵魂": "项目灵魂",
   "角色灵魂": "角色灵魂",
   "未分类导入": "未分类导入",
@@ -54,12 +59,14 @@ const FOLDER_PRIORITY = [
   "角色灵魂",
   "总大纲",
   "分卷大纲",
+  "幕级大纲",
   "章节细纲",
   "人物小传",
   "组织势力设定",
   "金手指与能力体系",
   "地点设定",
   "伏笔计划",
+  "创作方法",
   "未分类导入",
 ]
 
@@ -103,6 +110,9 @@ export function MaterialImportView() {
   const [status, setStatus] = useState("")
   const [result, setResult] = useState<MaterialImportResult | null>(null)
   const [useLlmClassification, setUseLlmClassification] = useState(true)
+  // 文件处理方式：auto=应用自动判定；force-chapters/force-settings=用户手动指定，
+  // 用于在自动判定误判时（如设定总纲被当成章节正文）人工兜底。
+  const [importMode, setImportMode] = useState<MaterialImportMode>("auto")
   const [llmExpanded, setLlmExpanded] = useState(false)
   const [modelOptions, setModelOptions] = useState<string[]>([])
   const [modelListState, setModelListState] = useState<{ loading: boolean; message: string; success: boolean } | undefined>(undefined)
@@ -349,9 +359,11 @@ export function MaterialImportView() {
         novelConfig,
         targetPaths,
         tauriReadFile,
-        (current, total, analyzedItems) => {
-          setAnalyzingProgress(`正在分析 ${current}/${total}... 本文件提炼出 ${analyzedItems.length} 个条目`)
+        (current, total, analyzedItems, _accumulatedTotal, statusText) => {
+          const base = `正在分析 ${current}/${total}... 本文件提炼出 ${analyzedItems.length} 个条目`
+          setAnalyzingProgress(statusText ? `${base} ${statusText}` : base)
         },
+        importMode,
       )
       const targetPathSet = new Set(targetPaths.map((path) => normalizePath(path)))
       const mergedRaw = mode !== "all" && materialImportState.analysisResult
@@ -378,7 +390,11 @@ export function MaterialImportView() {
       const mergedItemPathSet = new Set(merged.items.map((item) => normalizePath(item.sourcePath)))
       const mergedErrorPathSet = new Set(merged.errors.map((error) => normalizePath(error.sourcePath)))
       const remainingCount = sourcePaths.filter((path) => !mergedItemPathSet.has(normalizePath(path)) && !mergedErrorPathSet.has(normalizePath(path))).length
-      setAnalyzingProgress(`分析完成：成功 ${merged.items.length} 项，失败 ${merged.errors.length} 项，未完成 ${remainingCount} 个文件`)
+      const heuristicCount = merged.items.filter((item) => item.classify_source === "heuristic").length
+      // 兜底率显性化：≥30% 提醒用户模型分类大量缺失（可能因计划缺漏走了词表兜底），建议重新导入
+      const heuristicRatio = merged.items.length > 0 ? heuristicCount / merged.items.length : 0
+      const heuristicHint = heuristicRatio >= 0.3 ? `；⚠ ${Math.round(heuristicRatio * 100)}% 条目未走模型分类，建议重新导入` : ""
+      setAnalyzingProgress(`分析完成：成功 ${merged.items.length} 项（模型分类 ${merged.items.length - heuristicCount} · 关键词兜底 ${heuristicCount}），失败 ${merged.errors.length} 项，未完成 ${remainingCount} 个文件${heuristicHint}`)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setAnalyzingProgress(`分析过程出错：${message}`)
@@ -401,6 +417,7 @@ export function MaterialImportView() {
           novelConfig,
           sourcePaths,
           useLlmClassification,
+          importMode,
         )
 
       setResult(importResult)
@@ -449,12 +466,15 @@ export function MaterialImportView() {
       "character_soul",
       "story_outline",
       "volume_outline",
+      "act_outline",
       "chapter_outline",
       "character_profile",
       "organization",
       "power_system",
       "location",
       "foreshadowing",
+      "writing_method",
+      "custom",
       "unknown",
     ]
     const groups: Partial<Record<MaterialTargetType, MaterialImportResult["items"]>> = {}
@@ -625,7 +645,28 @@ export function MaterialImportView() {
           </p>
 
           {useLlmClassification && sourcePaths.length > 0 && (
-            <div className="pt-2">
+            <div className="space-y-2 pt-2">
+              <div className="flex items-center gap-3">
+                <Label htmlFor="material-import-mode" className="shrink-0 text-sm">文件处理方式</Label>
+                <select
+                  id="material-import-mode"
+                  value={importMode}
+                  onChange={(event) => setImportMode(event.target.value as MaterialImportMode)}
+                  disabled={analyzing || importing}
+                  className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <option value="auto">自动判定（默认）</option>
+                  <option value="force-chapters">章节正文（按第N章拆分提章纲）</option>
+                  <option value="force-settings">设定资料（AI 分类入库，不拆章）</option>
+                </select>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {importMode === "force-chapters"
+                  ? "已手动指定：所有文件按小说章节正文处理，逐章提取章纲。仅适用于真正的章节文件。"
+                  : importMode === "force-settings"
+                    ? "已手动指定：所有文件按设定资料处理，由 AI 分类入库，即使文中出现大量「第N章」「第X幕」字样也不会被拆章。"
+                    : "由应用自动判断每个文件是章节正文还是设定资料；若判定有误（如设定总纲被误拆成章纲），可在此手动指定。"}
+              </p>
               <Button
                 type="button"
                 onClick={() => void handleAnalyze("all")}
@@ -965,6 +1006,7 @@ export function MaterialImportView() {
                           {item.chapter_number != null ? ` · 第${item.chapter_number}章` : ""}
                           {item.targetType === "character_soul" && item.character_name ? ` · 灵魂角色：${item.character_name}` : ""}
                           {item.targetType === "project_soul" ? " · 项目灵魂" : ""}
+                          {item.classify_source === "heuristic" ? " · 关键词兜底" : ""}
                         </span>
                         <span className="ml-2 opacity-50 break-all">来源：{normalizePath(item.sourcePath)}</span>
                       </span>
@@ -1136,6 +1178,7 @@ export function MaterialImportView() {
                 <h4 className="truncate text-sm font-semibold">{previewItem.title}</h4>
                 <p className="truncate text-xs text-muted-foreground">
                   来源：{previewItem.sourceName} · 归类：{TARGET_TYPE_LABELS[previewItem.targetType] || previewItem.targetType} → {previewItem.outline_folder || "未分类导入"}
+                  {previewItem.classify_source === "heuristic" ? " · 分类：关键词兜底" : ""}
                 </p>
               </div>
               <div className="ml-3 flex items-center gap-1 shrink-0">

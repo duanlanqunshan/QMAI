@@ -4,6 +4,7 @@ import { getProviderConfig, type RequestOverrides } from "./llm-providers"
 import { getHttpFetch, isFetchNetworkError } from "./tauri-fetch"
 import { countReasoningCharsInLine, extractReasoningTextFromLine } from "./reasoning-detector"
 import { resolveRuntimeLocalCliConfig } from "./local-cli-config"
+import { ReasoningOnlyResponseError } from "./llm-errors"
 
 export type { ChatMessage, RequestOverrides } from "./llm-providers"
 export { isFetchNetworkError } from "./tauri-fetch"
@@ -57,6 +58,15 @@ async function streamViaCodexCli(
 
 const NETWORK_RETRY_DELAYS_MS = [30_000, 60_000, 90_000, 120_000]
 export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 30 * 60 * 1000
+
+/**
+ * 首 token 超时：连接已建立，但服务端在此时长内没有吐出任何内容（含 reasoning）时提前失败。
+ *
+ * 场景（2026-11-05）：NVIDIA NIM 等免费通道排队/冷启动可能几十秒无首字；旧行为是等到
+ * 调用方自己的总超时后静默返回空结果，用户只看到"未返回内容"这种难懂的报错。
+ * 现在改为明确报"首字响应超时"，并让真正的死连接更快暴露。
+ */
+export const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 90 * 1000
 
 /**
  * SSE stream terminator markers across the providers we support.
@@ -211,6 +221,10 @@ export async function streamChat(
   let combinedSignal = signal
   let timeoutController: AbortController | undefined
   let timeoutFired = false
+  // 首 token 超时（见 DEFAULT_FIRST_TOKEN_TIMEOUT_MS）：连接建立后迟迟无首字时提前失败。
+  let firstTokenController: AbortController | undefined
+  let firstTokenTimedOut = false
+  let firstTokenTimerId: ReturnType<typeof setTimeout> | undefined
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined
   const onUserAbort = () => {
@@ -228,6 +242,13 @@ export async function streamChat(
     if (signal) {
       signal.addEventListener("abort", onUserAbort, { once: true })
     }
+    // 首 token 超时通过桥接汇入 timeoutController，使读取循环的 combinedSignal 检查即可感知。
+    firstTokenController = new AbortController()
+    firstTokenController.signal.addEventListener(
+      "abort",
+      () => { timeoutController?.abort() },
+      { once: true },
+    )
     combinedSignal = timeoutController.signal
   }
 
@@ -376,15 +397,34 @@ export async function streamChat(
   // detector.ts.
   let contentCharsEmitted = 0
   let reasoningCharsObserved = 0
+  const clearFirstTokenTimer = () => {
+    if (firstTokenTimerId) {
+      clearTimeout(firstTokenTimerId)
+      firstTokenTimerId = undefined
+    }
+  }
   const recordToken = (text: string) => {
+    clearFirstTokenTimer()
     contentCharsEmitted += text.length
     onToken(text)
   }
   const recordReasoning = (line: string) => {
     const reasoningParts = extractReasoningTextFromLine(line)
+    if (reasoningParts.length > 0) clearFirstTokenTimer()
     for (const part of reasoningParts) {
       callbacks.onReasoningToken?.(part)
     }
+  }
+
+  // 首 token 计时：连接已就绪，若 90 秒内没有任何内容（含 reasoning）则判定首字超时，
+  // 走明确错误而不是静默空结果。
+  if (typeof AbortSignal.timeout === "function") {
+    firstTokenTimerId = setTimeout(() => {
+      if (contentCharsEmitted === 0 && reasoningCharsObserved === 0 && !combinedSignal?.aborted) {
+        firstTokenTimedOut = true
+        firstTokenController?.abort()
+      }
+    }, DEFAULT_FIRST_TOKEN_TIMEOUT_MS)
   }
 
   try {
@@ -451,19 +491,31 @@ export async function streamChat(
       contentCharsEmitted === 0 &&
       reasoningCharsObserved >= REASONING_DIAGNOSTIC_THRESHOLD
     ) {
+      const sentBody = body && typeof body === "object" ? body as Record<string, unknown> : {}
       onError(
-        new Error(
-          `Model produced ${reasoningCharsObserved.toLocaleString()} characters of reasoning / chain-of-thought, but no actual response content. ` +
-          `This usually means the endpoint hit a thinking-token limit, the model didn't transition from thinking to answering, ` +
-          `or the endpoint is misbehaving (the official Anthropic / OpenAI APIs don't have this issue). ` +
-          `Try a shorter input, increase max_tokens, or switch to a different model in Settings.`,
-        ),
+        new ReasoningOnlyResponseError({
+          reasoningChars: reasoningCharsObserved,
+          finishReason,
+          outputBudget: [
+            sentBody.max_tokens,
+            sentBody.max_completion_tokens,
+            sentBody.max_output_tokens,
+            (sentBody.generationConfig as Record<string, unknown> | undefined)?.maxOutputTokens,
+          ].find((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0),
+        }),
       )
       return
     }
 
     onDone({ finishReason })
   } catch (err) {
+    if (firstTokenTimedOut) {
+      onError(new Error(
+        `模型已连接，但 ${Math.round(DEFAULT_FIRST_TOKEN_TIMEOUT_MS / 1000)} 秒内没有返回任何内容（首字响应超时）。`
+        + `常见原因是该服务排队/负载高，或该模型在服务端暂不可用；可稍后重试或更换模型。`,
+      ))
+      return
+    }
     if (timeoutFired) {
       onError(new Error(`模型请求超过 ${Math.round(timeoutMs / 60000)} 分钟，已停止。`))
       return
@@ -484,6 +536,7 @@ export async function streamChat(
     reader.releaseLock()
   }
   } finally {
+    if (firstTokenTimerId) clearTimeout(firstTokenTimerId)
     clearTimeout(timeoutId)
     signal?.removeEventListener("abort", onUserAbort)
   }

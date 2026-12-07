@@ -4,7 +4,11 @@ import { isDirectRerankEndpoint, requestDirectRerank } from "@/lib/rerank-api"
 import { fetchLlmModelList } from "@/lib/settings-model-list"
 import type { EmbeddingConfig, LlmConfig, RerankConfig } from "@/stores/wiki-store"
 
-const TEST_TIMEOUT_MS = 30_000
+// 连通性测试超时。NVIDIA NIM 等免费通道排队/冷启动常需 30~90 秒（2026-11-05 实测），
+// 旧值 30 秒会把"慢但可用"误判为不可用。放宽到 95 秒，略长于 llm-client 的 90 秒
+// 首 token 超时，让更明确的"首字响应超时"错误优先上报。
+const TEST_TIMEOUT_MS = 95_000
+const TEST_TIMEOUT_SECONDS = Math.round(TEST_TIMEOUT_MS / 1000)
 
 export interface LlmModelTestResult {
   model: string
@@ -107,25 +111,36 @@ async function runChatModelTest(config: LlmConfig, prompt: string): Promise<LlmM
   const resolved = await resolveChatModelConfig(config)
   let content = ""
   let streamError: Error | null = null
+  let timedOut = false
 
-  await streamChat(
-    resolved.config,
-    [{ role: "user", content: prompt }],
-    {
-      onToken: (token) => {
-        content += token
+  const controller = new AbortController()
+  const timerId = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, TEST_TIMEOUT_MS)
+
+  try {
+    await streamChat(
+      resolved.config,
+      [{ role: "user", content: prompt }],
+      {
+        onToken: (token) => {
+          content += token
+        },
+        onDone: () => undefined,
+        onError: (error) => {
+          streamError = error
+        },
       },
-      onDone: () => undefined,
-      onError: (error) => {
-        streamError = error
+      controller.signal,
+      {
+        temperature: 0,
+        max_tokens: 80,
       },
-    },
-    AbortSignal.timeout(TEST_TIMEOUT_MS),
-    {
-      temperature: 0,
-      max_tokens: 80,
-    },
-  )
+    )
+  } finally {
+    clearTimeout(timerId)
+  }
 
   if (streamError) {
     throw normalizeModelTestError(streamError)
@@ -133,6 +148,13 @@ async function runChatModelTest(config: LlmConfig, prompt: string): Promise<LlmM
 
   const trimmed = content.trim()
   if (!trimmed) {
+    // 明确区分"超时"与"空内容"：超时不要报成"已连接但没有内容"。
+    if (timedOut) {
+      throw new Error(
+        `模型 ${resolved.model} 在 ${TEST_TIMEOUT_SECONDS} 秒内没有返回任何内容（响应超时）。`
+        + "常见原因是该服务排队/负载高，或该模型在服务端暂不可用；可稍后重试或更换模型。",
+      )
+    }
     throw new Error("模型已连接，但没有返回可用内容。")
   }
 

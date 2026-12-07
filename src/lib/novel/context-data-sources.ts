@@ -19,7 +19,7 @@ import { tokenizeQuery } from "@/lib/search"
 
 // 导入现有的辅助函数
 import {
-  readOutlineContent,
+  readOutlineContentCategorized,
   readChapterOutlineContent,
   searchRelevantContentUnified,
   searchGraphRelevantContent,
@@ -28,13 +28,37 @@ import {
 } from "./context-engine"
 
 /**
- * 大纲数据源
+ * 大纲数据源（2026-11-09 阶段3：层级自适应注入）
+ * 传入章号/卷号/章细纲命中状态/实体范围，由 readOutlineContentCategorized 执行
+ * 「章细纲 → 幕 → 卷 → 总纲」降级链与全局型资料相关性截断。
  */
 export const outlineDataSource: DataSource<string> = {
   name: "outline",
   priority: 1,
   async load(context: ContextLoadContext): Promise<string> {
-    return await readOutlineContent(context.projectPath)
+    // ① 章细纲命中探测：命中时幕/卷不再注入（降级链止于最细层级）
+    let chapterOutlineHit = false
+    if (context.chapterNumber) {
+      const chapterOutline = await readChapterOutlineContent(context.projectPath, context.chapterNumber).catch(() => "")
+      chapterOutlineHit = Boolean(chapterOutline.trim())
+    }
+    // 当前卷号：来自章节元数据/卷配置（与 volumeContextDataSource 同源），用于跨卷同号幕区间消歧
+    let volumeNumber: number | undefined
+    if (context.chapterNumber) {
+      try {
+        const volumes = await getChapterVolumes(context.projectPath, context.chapterNumber)
+        volumeNumber = volumes[0]?.volumeNumber
+      } catch {
+        volumeNumber = undefined
+      }
+    }
+    return await readOutlineContentCategorized(context.projectPath, {
+      chapterNumber: context.chapterNumber,
+      volumeNumber,
+      chapterOutlineHit,
+      entityScope: context.entityScope,
+      task: context.task,
+    }).then((result) => result.text)
   },
 }
 
@@ -481,8 +505,8 @@ export const characterBioDataSource: DataSource<string> = {
 
         // P2-9：按本章实体裁剪 —— 本章明确出现的人物才注入硬约束。
         // scope 为空（细纲不带人名等）时退化为全量注入，保底不漏。
-        const scope = context.entityScope
-        if (scope && scope.has("character") && !scope.characters.has(name)) {
+        // 标题常带副标题（如「陆衡·人物基础设定」），不能再用完全相等判断。
+        if (!characterBioMatchesScope(name, file.name, content, context.entityScope)) {
           continue
         }
 
@@ -496,6 +520,28 @@ export const characterBioDataSource: DataSource<string> = {
       return ""
     }
   },
+}
+
+function characterBioMatchesScope(
+  name: string,
+  fileName: string,
+  content: string,
+  scope: import("./entity-scope").EntityScope | undefined,
+): boolean {
+  if (!scope?.has("character")) return true
+
+  const titleText = normalizeSettingText(`${name}\n${fileName}`)
+  const characters = Array.from(scope.characters)
+    .map(normalizeSettingText)
+    .filter(Boolean)
+  if (characters.some((character) => titleText.includes(character))) return true
+
+  // 汇总卡没有人名标题，按正文关联；人物专卡即使提及其他人物也不因此混入。
+  if (!/核心人物|主要人物|人物一览|人物关系|人物档案|角色一览|角色关系|群像/.test(`${name}\n${fileName}`)) {
+    return false
+  }
+  const bodyText = normalizeSettingText(parseFrontmatter(content).body)
+  return characters.some((character) => bodyText.includes(character))
 }
 
 function flattenMarkdownFiles(nodes: FileNode[]): FileNode[] {
@@ -526,8 +572,8 @@ async function listCharacterBioFiles(projectPath: string): Promise<FileNode[]> {
 /**
  * 提取人物小传硬基线（兼容双格式，不改用户数据）：
  *  1) 命中【基础信息】…【…】 段 → 取该段；
- *  2) 无【基础信息】段（如主角这张用 **身份** / ### 一句话标签 等）→ 退化取标题下
- *     「**…**」加粗键值行 + 一到两个 ### 标题段落，拼成基线。
+ *  2) 无【基础信息】段（如主角这张用 **身份** 等）→ 取「**…**」加粗键值行；
+ *  3) 普通 Markdown 标题、列表或段落 → 保留正文，避免格式不受支持时静默丢空。
  */
 function extractCharacterBaseInfo(content: string): string {
   const body = parseFrontmatter(content).body
@@ -547,7 +593,45 @@ function extractCharacterBaseInfo(content: string): string {
   }
   if (lines.length > 0) return lines.join("；")
 
-  return ""
+  return body.replace(/^#\s+.*(?:\r?\n|$)/m, "").trim()
+}
+
+/**
+ * 关键名词表直读通道（2026-11-09 阶段3 D3）
+ * 仿 characterBioDataSource：直读 wiki/outlines/ 关键名词分组文件，不经 searchWiki
+ * （tokenizeQuery 会把类目词拆散做正文匹配，名词表正文通常不含类目词，检索恒空）。
+ * 名词表是跨章稳定引用资料，整组注入（预算 2500 字）。
+ */
+export const keyTermsDataSource: DataSource<string> = {
+  name: "keyTerms",
+  priority: 11.4,
+  async load(context: ContextLoadContext): Promise<string> {
+    try {
+      const pp = context.projectPath.replace(/\\/g, "/")
+      const tree = await listDirectory(`${pp}/wiki/outlines`)
+      const files = flattenMarkdownFiles(tree).filter((file) => {
+        const folderName = file.path.replace(/\\/g, "/").split("/wiki/outlines/")[1]?.split("/")[0] ?? ""
+        return /关键名词|名词表|术语/.test(folderName) || /关键名词|名词表/.test(file.name)
+      })
+      if (files.length === 0) return ""
+      const parts: string[] = []
+      for (const file of files) {
+        const content = await readFile(file.path).catch(() => "")
+        if (!content.trim()) continue
+        const parsed = parseFrontmatter(content)
+        const fm = parsed.frontmatter as Record<string, unknown> | null
+        const fmTitle = typeof fm?.title === "string" ? fm.title : ""
+        const h1 = content.match(/^#\s+(.+?)\s*$/m)?.[1]?.trim() ?? ""
+        const title = fmTitle || h1 || file.name.replace(/\.md$/i, "")
+        const body = parsed.body.trim()
+        if (!body) continue
+        parts.push(`【${title}】\n${body}`)
+      }
+      return parts.join("\n\n").slice(0, 2500)
+    } catch {
+      return ""
+    }
+  },
 }
 
 /**
@@ -672,6 +756,7 @@ export function getAllDataSources(): DataSource<any>[] {
     relatedSettingsDataSource,
     canonRulesDataSource,
     characterBioDataSource,
+    keyTermsDataSource,
     writingStyleDataSource,
     searchResultsDataSource,
     graphSearchResultsDataSource,

@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { LlmConfig } from "@/stores/wiki-store"
-import type { StreamCallbacks } from "@/lib/llm-client"
-import type { ContextPack } from "./context-engine"
+import type { ChatMessage, StreamCallbacks } from "@/lib/llm-client"
+import { buildContextPack, type ContextPack } from "./context-engine"
 import { buildReviewPrompt, reviewChapter, reviewChapterWithStatus, type ReviewLoadedContext } from "./review-adapter"
+import { ReasoningOnlyResponseError } from "@/lib/llm-errors"
 
 const mocks = vi.hoisted(() => ({
   streamChatMock: vi.fn(),
@@ -149,6 +150,14 @@ describe("review-adapter two-stage review", () => {
     expect(prompt).toContain("当前伏笔状态：旧钥匙、族谱缺页、门缝冷光都未回收。")
   })
 
+  it("审稿维度包含物理连续性、数字一致性与钩子回收（2026-11-09/10）", () => {
+    const prompt = buildReviewPrompt(contextPack, "主角直接说出族谱被换。")
+
+    expect(prompt).toContain("是否人物物理状态前后矛盾")
+    expect(prompt).toContain("是否数字前后不一致")
+    expect(prompt).toContain("未再回应的悬念")
+  })
+
   it("runs two-stage review (analysis high reasoning then JSON off reasoning) and returns structured results", async () => {
     llmConfig.reasoning = { mode: "off" }
     // 第 1 段：分析阶段（reasoning high）输出一段分析文本；
@@ -192,8 +201,9 @@ describe("review-adapter two-stage review", () => {
 
     // 两段式：共 2 次 streamChat 调用
     expect(streamChatMock).toHaveBeenCalledTimes(2)
-    // 第 1 次分析阶段：reasoning high
+    // 第 1 次分析阶段：reasoning high + 显式输出预算（防回退到协议默认 4096）
     expect(streamChatMock.mock.calls[0][4]?.reasoning?.mode).toBe("high")
+    expect(streamChatMock.mock.calls[0][4]?.max_tokens).toBe(16384)
     // 第 2 次 JSON 阶段：reasoning off + max_tokens 8192
     expect(streamChatMock.mock.calls[1][4]?.reasoning?.mode).toBe("off")
     expect(streamChatMock.mock.calls[1][4]?.max_tokens).toBe(8192)
@@ -221,6 +231,358 @@ describe("review-adapter two-stage review", () => {
       relatedMemory: "角色认知状态：主角不知道族谱已经被人换过。",
       suggestion: "改为通过族谱缺页和行为细节推断异常。",
     }])
+  })
+
+  it("审稿诊断记录模型、提示词规模、首 token 与 finishReason", async () => {
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => {})
+    try {
+      streamChatMock.mockImplementation(async (_config, _messages, callbacks) => {
+        callbacks.onToken("[]")
+        callbacks.onDone({ finishReason: "stop" })
+      })
+
+      await reviewChapterWithStatus("E:/Novel", "测试正文", 8)
+
+      const diagnostics = debug.mock.calls.map((args) => args.join(" ")).join("\n")
+      expect(diagnostics).toContain("model=%s")
+      expect(diagnostics).toContain("test-review-model")
+      expect(diagnostics).toContain("prompt_chars=")
+      expect(diagnostics).toContain("first_token_ms=")
+      expect(diagnostics).toContain("reasoning_chars=")
+      expect(diagnostics).toContain("content_chars=")
+      expect(diagnostics).toContain("finish_reason=%s")
+      expect(diagnostics).toContain(" stop")
+    } finally {
+      debug.mockRestore()
+    }
+  })
+
+  it("审稿 JSON 阶段思考-only 保持原设置并增加结果余量重试（2026-11-19 终稿复核超时回归）", async () => {
+    streamChatMock
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        // 分析阶段：正常完成
+        callbacks.onToken("分析：本章无阻断问题。")
+        callbacks.onDone()
+      })
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        // JSON 阶段第 1 次：始终思考模型只返回思考（reasoning off 不被执行）
+        callbacks.onReasoningToken?.("只有思考，没有 JSON")
+        callbacks.onError(new ReasoningOnlyResponseError({ reasoningChars: 9000, finishReason: "length", outputBudget: 8192 }))
+      })
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        // JSON 阶段重试：输出 JSON
+        callbacks.onToken(JSON.stringify([{
+          severity: "info", type: "style", message: "称谓建议", evidence: "正文片段", relatedMemory: "", suggestion: "统一称谓",
+        }]))
+        callbacks.onDone()
+      })
+
+    const thinking: string[] = []
+    const status = await reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {
+      onThinking: (content) => thinking.push(content),
+    })
+
+    expect(status.status).toBe("completed")
+    // 分析 1 次 + JSON 2 次（首次 + 增额重试）
+    expect(streamChatMock).toHaveBeenCalledTimes(3)
+    expect(streamChatMock.mock.calls[1][4]?.max_tokens).toBe(8192)
+    expect(streamChatMock.mock.calls[2][4]?.max_tokens).toBe(32768)
+    expect(thinking.some((s) => s.includes("审稿结果生成") && s.includes("8192 → 32768"))).toBe(true)
+  })
+
+  it("审稿 JSON 阶段连续无新输出超过 3 分钟判定停滞并给出中文原因", async () => {
+    vi.useFakeTimers()
+    try {
+      streamChatMock
+        .mockImplementationOnce(async (_config, _messages, callbacks) => {
+          callbacks.onToken("分析：本章无阻断问题。")
+          callbacks.onDone()
+        })
+        .mockImplementationOnce(async (_config, _messages, _callbacks, requestSignal?: AbortSignal) => {
+          // JSON 阶段：彻底静默（真挂起）
+          await new Promise<void>((resolve) => {
+            requestSignal?.addEventListener("abort", () => resolve(), { once: true })
+          })
+        })
+
+      const pending = reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {})
+      const assertion = expect(pending).resolves.toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("连续无新输出"),
+      })
+      await vi.advanceTimersByTimeAsync(4 * 60_000)
+      await assertion
+      // 停滞中止：JSON 只发 1 次请求
+      expect(streamChatMock).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("审稿 JSON 阶段持续思考超过旧 180 秒硬切仍正常完成（活动重置计时）", async () => {
+    vi.useFakeTimers()
+    try {
+      streamChatMock.mockImplementation(async (_config, messages: Array<{ role: string; content: string }>, callbacks, requestSignal?: AbortSignal) => {
+        const isJsonStage = messages.some((message) => message.content.includes("=== 阶段分析结果"))
+        if (!isJsonStage) {
+          callbacks.onToken("分析：本章无阻断问题。")
+          callbacks.onDone()
+          return
+        }
+        await new Promise<void>((resolve) => {
+          let elapsed = 0
+          const timer = setInterval(() => {
+            elapsed += 60_000
+            callbacks.onReasoningToken?.("持续思考 JSON 结构")
+            if (elapsed >= 4 * 60_000) {
+              clearInterval(timer)
+              callbacks.onToken(JSON.stringify([]))
+              callbacks.onDone()
+              resolve()
+            }
+          }, 60_000)
+          requestSignal?.addEventListener("abort", () => {
+            clearInterval(timer)
+            resolve()
+          }, { once: true })
+        })
+      })
+
+      const pending = reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {})
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      await expect(pending).resolves.toMatchObject({ status: "completed", issues: [] })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("分析阶段思考-only 保持 high 档位并增加结果余量重试（2026-11-19 MiniMax 4096 额度场景）", async () => {
+    streamChatMock
+      .mockImplementationOnce(async (
+        _config: LlmConfig,
+        _messages: Array<{ role: string; content: string }>,
+        callbacks: StreamCallbacks,
+      ) => {
+        callbacks.onReasoningToken?.("只有思考，没有正文")
+        callbacks.onError(new ReasoningOnlyResponseError({
+          reasoningChars: 11719, finishReason: "length", outputBudget: 4096,
+        }))
+      })
+      .mockImplementationOnce(async (
+        _config: LlmConfig,
+        _messages: Array<{ role: string; content: string }>,
+        callbacks: StreamCallbacks,
+      ) => {
+        callbacks.onToken("分析：重试后产出审稿分析。")
+        callbacks.onDone()
+      })
+      .mockImplementationOnce(async (
+        _config: LlmConfig,
+        _messages: Array<{ role: string; content: string }>,
+        callbacks: StreamCallbacks,
+      ) => {
+        callbacks.onToken(JSON.stringify([]))
+        callbacks.onDone()
+      })
+
+    const thinking: string[] = []
+    const status = await reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {
+      onThinking: (content) => thinking.push(content),
+    })
+
+    expect(status.status).toBe("completed")
+    // 分析阶段共 2 次请求 + JSON 阶段 1 次
+    expect(streamChatMock).toHaveBeenCalledTimes(3)
+    // 首次：显式预算 16384（而非默认 4096）；重试：保持 high 档位、额度增至 32768
+    expect(streamChatMock.mock.calls[0][4]?.max_tokens).toBe(16384)
+    expect(streamChatMock.mock.calls[1][4]?.max_tokens).toBe(32768)
+    expect(streamChatMock.mock.calls[1][4]?.reasoning?.mode).toBe("high")
+    expect(thinking.some((s) => s.includes("输出额度 16384 → 32768"))).toBe(true)
+    expect(thinking.some((s) => s.includes("保持 high 思考档位"))).toBe(true)
+  })
+
+  it("审稿分析阶段思考持续输出超过 5 分钟不被砍（活动重置停滞计时）", async () => {
+    vi.useFakeTimers()
+    try {
+      streamChatMock.mockImplementation(async (
+        _config: LlmConfig,
+        messages: Array<{ role: string; content: string }>,
+        callbacks: StreamCallbacks,
+        requestSignal?: AbortSignal,
+      ) => {
+        const isJsonStage = messages.some((message) => message.content.includes("=== 阶段分析结果"))
+        if (isJsonStage) {
+          callbacks.onToken(JSON.stringify([]))
+          callbacks.onDone()
+          return
+        }
+        await new Promise<void>((resolve) => {
+          let elapsed = 0
+          const timer = setInterval(() => {
+            elapsed += 60_000
+            callbacks.onReasoningToken?.("持续思考片段")
+            if (elapsed >= 6 * 60_000) {
+              clearInterval(timer)
+              callbacks.onToken("分析：长思考后完成审稿分析。")
+              callbacks.onDone()
+              resolve()
+            }
+          }, 60_000)
+          requestSignal?.addEventListener("abort", () => {
+            clearInterval(timer)
+            resolve()
+          }, { once: true })
+        })
+      })
+
+      const pending = reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {})
+      await vi.advanceTimersByTimeAsync(7 * 60_000)
+      const status = await pending
+
+      expect(status.status).toBe("completed")
+      expect(streamChatMock.mock.calls[0][4]?.max_tokens).toBe(16384)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("审稿分析遇到 Connection lost 时带退避自动重试", async () => {
+    vi.useFakeTimers()
+    try {
+      const notes: string[] = []
+      streamChatMock
+        .mockImplementationOnce(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+          callbacks.onError(new Error("Connection lost during streaming. Try again."))
+        })
+        .mockImplementationOnce(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+          callbacks.onToken("[]")
+          callbacks.onDone()
+        })
+        .mockImplementationOnce(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+          callbacks.onToken("[]")
+          callbacks.onDone()
+        })
+
+      const pending = reviewChapterWithStatus("E:/Novel", "审稿正文", 8, {
+        onThinking: (note) => notes.push(note),
+      })
+      await vi.advanceTimersByTimeAsync(2100)
+      await expect(pending).resolves.toMatchObject({ status: "completed", issues: [] })
+      expect(streamChatMock).toHaveBeenCalledTimes(3)
+      expect(notes.join("\n")).toContain("连接中断")
+      expect(notes.join("\n")).toContain("自动重试")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("精简审稿遇到 Connection lost 时同样自动重试", async () => {
+    vi.useFakeTimers()
+    try {
+      streamChatMock
+        .mockImplementationOnce(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+          callbacks.onError(new Error("完整分析中断"))
+        })
+        .mockImplementationOnce(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+          callbacks.onError(new Error("Connection lost during streaming. Try again."))
+        })
+        .mockImplementationOnce(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+          callbacks.onToken("[]")
+          callbacks.onDone()
+        })
+
+      const pending = reviewChapterWithStatus("E:/Novel", "审稿正文", 8)
+      await vi.advanceTimersByTimeAsync(2100)
+      await expect(pending).resolves.toMatchObject({ status: "completed", issues: [] })
+      expect(streamChatMock).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("完整审稿分析停滞后降级为精简硬约束审稿，不再原样等待或直接放弃", async () => {
+    vi.useFakeTimers()
+    try {
+      streamChatMock
+        .mockImplementationOnce(async (_config, _messages, _callbacks, requestSignal?: AbortSignal) => {
+          await new Promise<void>((resolve) => {
+            requestSignal?.addEventListener("abort", () => resolve(), { once: true })
+          })
+        })
+        .mockImplementationOnce(async (_config, _messages, callbacks) => {
+          callbacks.onToken(JSON.stringify([]))
+          callbacks.onDone()
+        })
+
+      const pending = reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {})
+      await vi.advanceTimersByTimeAsync(6 * 60_000)
+      await expect(pending).resolves.toMatchObject({ status: "completed", mode: "compact", issues: [] })
+
+      expect(streamChatMock).toHaveBeenCalledTimes(2)
+      expect(streamChatMock.mock.calls[0][4]?.reasoning?.mode).toBe("high")
+      expect(streamChatMock.mock.calls[1][4]?.reasoning?.mode).toBe("auto")
+      const compactPrompt = String(streamChatMock.mock.calls[1][1][1]?.content)
+      expect(compactPrompt).toContain("精简硬约束审稿")
+      expect(compactPrompt).toContain("是否人物物理状态前后矛盾")
+      expect(compactPrompt).not.toContain("是否爽点缺失")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("精简硬约束降级最多一次请求，不再叠加思考-only 增额重试", async () => {
+    streamChatMock
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        callbacks.onError(new Error("完整分析连接中断"))
+      })
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        callbacks.onReasoningToken?.("精简审稿仍只有思考")
+        callbacks.onError(new ReasoningOnlyResponseError({ reasoningChars: 5000, finishReason: "length", outputBudget: 8192 }))
+      })
+
+    const status = await reviewChapterWithStatus("E:/Novel", "主角直接说出族谱被换。", 8, {})
+
+    expect(status.status).toBe("failed")
+    if (status.status === "failed") {
+      expect(status.reason).toContain("完整分析连接中断")
+      expect(status.reason).toContain("精简")
+    }
+    expect(streamChatMock).toHaveBeenCalledTimes(2)
+  })
+
+  it("终稿复核使用润色差异与硬约束上下文，而不是重复完整 25 维审稿", async () => {
+    vi.mocked(buildContextPack).mockClear()
+    streamChatMock
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        callbacks.onToken("润色差异未发现新增设定冲突。")
+        callbacks.onDone()
+      })
+      .mockImplementationOnce(async (_config, _messages, callbacks) => {
+        callbacks.onToken(JSON.stringify([]))
+        callbacks.onDone()
+      })
+
+    const status = await reviewChapterWithStatus(
+      "E:/Novel",
+      "共同段落\n润色后的新表述",
+      8,
+      {},
+      undefined,
+      {
+        scope: "polish-diff",
+        previousContent: "共同段落\n润色前的旧表述",
+        contextPack,
+      },
+    )
+
+    expect(status.status).toBe("completed")
+    expect(buildContextPack).not.toHaveBeenCalled()
+    const analysisPrompt = String(streamChatMock.mock.calls[0][1][1]?.content)
+    expect(analysisPrompt).toContain("润色前后差异")
+    expect(analysisPrompt).toContain("润色前的旧表述")
+    expect(analysisPrompt).toContain("润色后的新表述")
+    expect(analysisPrompt).toContain("是否人物物理状态前后矛盾")
+    expect(analysisPrompt).not.toContain("是否爽点缺失")
   })
 
   it("returns empty array when JSON stage produces no JSON bracket", async () => {

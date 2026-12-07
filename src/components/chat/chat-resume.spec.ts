@@ -5,9 +5,67 @@ import {
   canContinueUnfinishedDeepChapter,
   extractContinueUnfinishedDeepChapterContext,
   stripContinueUnfinishedDeepChapterContext,
+  resolveDeepChapterResumeCheckpoint,
+  getUnfinishedDeepChapterProse,
 } from "./chat-resume"
 
 describe("chat deep chapter resume", () => {
+  it("拒绝把继续命令当作原始需求的坏快照，并恢复真实任务书", () => {
+    const root = "<think>\n## 阶段2·写作任务书 ✅\n真实任务书\n</think>"
+    const content = appendContinueUnfinishedDeepChapterContext(root + "\n出错：继续未完成失败", {
+      originalRequest: "生成第2章",
+      resumeContext: root,
+      checkpoint: { version: 1, originalRequest: "继续未完成", stage: "after_draft", taskBrief: "错误快照", draftContent: "不可信正文" },
+    })
+
+    expect(extractContinueUnfinishedDeepChapterContext(content)?.checkpoint).toBeUndefined()
+    expect(resolveDeepChapterResumeCheckpoint(content, "生成第2章", 2)).toMatchObject({
+      originalRequest: "生成第2章", stage: "after_task_brief", taskBrief: "真实任务书",
+    })
+  })
+
+  it("失败消息仅提取真实正文，不保存思考、阶段总结、错误或隐藏恢复数据", () => {
+    const prose = "# 第3章\n\n真实正文，仍然保留原有细节。"
+    const content = appendContinueUnfinishedDeepChapterContext(
+      `<think>思考不是正文</think>\n${prose}\n\n已完成阶段：初稿。\n\n出错：继续未完成失败：未返回后续内容`,
+      { originalRequest: "生成第3章", resumeContext: "不属于正文的隐藏数据" },
+    )
+
+    expect(getUnfinishedDeepChapterProse(content)).toBe(prose)
+    expect(getUnfinishedDeepChapterProse("<think>只有思考</think>\n出错：继续未完成失败：错误说明")).toBe("")
+  })
+
+  it("没有完成标记的思考不能被升级为任务书或正文快照", () => {
+    const content = "<think>\n## 阶段2：写作任务书\n仍在思考，未返回完整计划\n</think>\n出错：继续未完成失败"
+    expect(resolveDeepChapterResumeCheckpoint(content, "生成第1章", 1)).toBeUndefined()
+  })
+
+  it("旧消息无快照时只恢复原始链中已确认的任务书和正文，不采纳后续失败思考", () => {
+    const draft = "# 第3章 旧屋\n\n" + "主角沿着旧屋的门廊往里走，始终没有泄露自己的来意。".repeat(20)
+    const root = [
+      "<think>\n## 阶段2·写作任务书 ✅\n已经确认的任务书\n</think>",
+      `<think>\n## 阶段3·正文初稿 ✅（约500字）\n${draft}\n</think>`,
+      "出错：深度生成章节失败：网络断开",
+    ].join("\n\n")
+    const failed = appendContinueUnfinishedDeepChapterContext("<think>后续失败思考</think>\n出错：继续未完成失败", {
+      originalRequest: "生成第3章",
+      rootResumeContext: root,
+      resumeContext: "<think>\n## 阶段3·正文初稿 ✅\n这只是后续失败思考，不能覆盖原稿\n</think>",
+    })
+
+    const checkpoint = resolveDeepChapterResumeCheckpoint(failed, "生成第3章", 3)
+
+    expect(checkpoint).toMatchObject({
+      version: 1,
+      originalRequest: "生成第3章",
+      chapterNumber: 3,
+      stage: "after_draft",
+      taskBrief: "已经确认的任务书",
+      draftContent: draft,
+    })
+    expect(checkpoint?.draftContent).not.toContain("后续失败思考")
+  })
+
   it("only allows continuation for failed deep chapter messages with thinking content", () => {
     expect(canContinueUnfinishedDeepChapter("<think>阶段1</think>\n\n出错：深度生成章节失败：无法连接")).toBe(true)
     expect(canContinueUnfinishedDeepChapter("<think>## 继续未完成\n已经继续了一段</think>\n\n出错：继续未完成失败：error sending request")).toBe(true)

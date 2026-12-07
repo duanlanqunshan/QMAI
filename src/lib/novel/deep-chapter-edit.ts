@@ -4,6 +4,8 @@ import type { LlmConfig } from "@/stores/wiki-store"
 import { resolveUserVisibleReasoning } from "@/lib/user-visible-reasoning"
 import { applyChapterEditPatches, parseChapterEditPatches } from "./chapter-edit-patch"
 import { buildHumanWritingDirective } from "@/lib/writing/human-writing"
+import { nextReasoningOutputBudget } from "@/lib/generation-budget"
+import { isReasoningOnlyResponseError } from "@/lib/llm-errors"
 
 export interface DeepChapterEditChapter {
   chapterNumber: number
@@ -67,6 +69,8 @@ export type DeepChapterEditEvent =
   | "timeout"
   | "retry"
   | "error"
+  /** 长等待期间的进度播报（如模型持续思考中），让用户知道没有挂死 */
+  | "progress"
 
 /** 阶段状态回调，UI 据此实时显示进度和具体故障原因。 */
 export interface DeepChapterEditStageStatus {
@@ -96,8 +100,30 @@ export interface DeepChapterEditDeps {
   onToken?: (token: string) => void
 }
 
-const DEEP_EDIT_ANALYSIS_TIMEOUT_MS = 6 * 60 * 1000
-const DEEP_EDIT_PATCH_TIMEOUT_MS = 5 * 60 * 1000
+/**
+ * 阶段超时模型（2026-11-19 修订）：从「总时长硬切」改为「停滞检测 + 宽松总上限」。
+ *
+ * 旧模型：分析 6 分钟 / 补丁 5 分钟到点就中止。实测问题：MiniMax-M3.1-Flash 这类
+ * 始终思考的模型在补丁阶段已持续思考 7000+ 字符（仍在推进），5 分钟一到就被判定
+ * 「在思考阶段耗时过长」并停止写回——用户看到的是"还能继续想却被砍了"。
+ *
+ * 新模型：
+ *  - 停滞超时（主守卫）：连续 N 秒没有任何新 token（正文或思考都算活动）才判定挂起。
+ *    只要模型还在吐字，思考多久都不中止。
+ *  - 总时长上限（兜底）：避免真正无界的等待（模型陷入死循环式思考）。
+ *  - collectText 路径无法观测 token 活动，只用总时长上限。
+ */
+const DEEP_EDIT_ANALYSIS_STALL_TIMEOUT_MS = 150 * 1000
+const DEEP_EDIT_PATCH_STALL_TIMEOUT_MS = 180 * 1000
+const DEEP_EDIT_ANALYSIS_TOTAL_TIMEOUT_MS = 20 * 60 * 1000
+const DEEP_EDIT_PATCH_TOTAL_TIMEOUT_MS = 25 * 60 * 1000
+
+interface StageTimeouts {
+  /** 连续无任何 token 的容忍时长 */
+  stallMs: number
+  /** 阶段总时长上限 */
+  totalMs: number
+}
 const REASONING_ONLY_ERROR = /reasoning(?:\s*\/\s*chain-of-thought)?[\s\S]*no actual response content/i
 const NETWORK_ERROR = /connection lost|网络|fetch|Network|timeout.*HTTP|HTTP \d{3}/i
 const USER_ABORT_MESSAGE = "深度编辑已取消。"
@@ -155,7 +181,7 @@ export async function runDeepChapterEdit(
     analysisMessages,
     signal,
     { reasoning: { mode: "low" }, max_tokens: 16384 },
-    DEEP_EDIT_ANALYSIS_TIMEOUT_MS,
+    { stallMs: DEEP_EDIT_ANALYSIS_STALL_TIMEOUT_MS, totalMs: DEEP_EDIT_ANALYSIS_TOTAL_TIMEOUT_MS },
     "analysis",
     "分析阶段",
   )
@@ -192,7 +218,7 @@ export async function runDeepChapterEdit(
     patchMessages,
     signal,
     { reasoning: { mode: "off" }, max_tokens: 16384 },
-    DEEP_EDIT_PATCH_TIMEOUT_MS,
+    { stallMs: DEEP_EDIT_PATCH_STALL_TIMEOUT_MS, totalMs: DEEP_EDIT_PATCH_TOTAL_TIMEOUT_MS },
     "patch",
     "补丁阶段",
     true,
@@ -220,7 +246,7 @@ export async function runDeepChapterEdit(
     })
   }
 
-  const { patches, truncated } = parseChapterEditPatches(patchText)
+  const { patches, truncated, loose } = parseChapterEditPatches(patchText)
 
   // 截断告警：模型在 patch 阶段因 max_tokens/流式中断丢掉了最后一块的闭合标记，
   // 但前面已闭合的有效补丁照常应用——只在 UI 提示用户「部分内容因额度截断未应用」。
@@ -267,10 +293,21 @@ export async function runDeepChapterEdit(
     return [{ ...chapter, content: applied.content }]
   })
   if (chapters.length === 0) {
-    throw new Error("深度编辑返回的修改没有命中本次待修改章节，已停止写回。")
+    const patchChapters = [...new Set(patches.map((patch) => patch.chapterNumber))].sort((a, b) => a - b)
+    const targetChapters = input.chapters.map((chapter) => chapter.chapterNumber).sort((a, b) => a - b)
+    // 理论上此分支 patches 必非空（空补丁已在上面处理）；兜底避免文案出现「第undefined章」
+    if (patchChapters.length === 0) throw new Error("深度编辑返回的修改没有命中本次待修改章节，已停止写回。")
+    throw new Error(
+      `修改内容指向第${patchChapters.join("、")}章，但本次选中的是第${targetChapters.join("、")}章，两者不一致，已停止写回。`
+      + `请在左侧选中第${patchChapters[0]}章后重试，或在修改要求里写明「修改第${patchChapters[0]}章」。`,
+    )
   }
 
-  return { analysis: analysisText, chapters, usedDocuments, rewriteMode: false }
+  // 畸形格式（宽松容错解析）拿到的补丁：补丁已精确应用、chapters 是完整章节内容，
+  // 但按产品方向不自动写回——走 rewriteMode，让用户在对话框看完整正文、手动点「保存为章节」确认。
+  // chapters 直接沿用原章节文件读到的内容（含原有标题/frontmatter），不做标题前置，
+  // 避免对已含 frontmatter 的章节造成双标题或结构破坏。
+  return { analysis: analysisText, chapters, usedDocuments, rewriteMode: loose }
 }
 
 function ensureRewrittenChapterTitle(content: string, chapter: DeepChapterEditChapter): string {
@@ -350,48 +387,85 @@ async function collectModelText(
  * 设计目标：
  * - 阶段级软超时优先于全局 stopgap 触发；
  * - 用户主动停止永远向上抛出（不被降级吞掉）；
- * - reasoning-only 响应 → 自动 off 重试一次；
+ * - reasoning-only 响应 → 保持原思考设置，增加结果余量后重试一次；
  * - 超时一律不重试——避免无界延长用户等待时间，让准确的中文诊断立即上报；
  * - 超时时根据已收到的 token 数分类诊断，让用户知道是"连不上"还是"在思考"还是"未完成"；
  * - onStage 回调实时透出阶段进度，UI 不再黑盒。
  */
+const DEEP_EDIT_CONNECTION_ATTEMPTS = 3
+const DEEP_EDIT_CONNECTION_DELAYS = [2000, 4000]
+
+/** 传输层断连（含 collectStageText 转译后的中文文案）——与审稿侧同类瞬时故障，值得退避重试。 */
+function isDeepEditConnectionLost(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return /无法连接到模型(服务|接口)|Connection lost|during streaming|fetch failed|econnreset|etimedout|econnrefused|socket hang up|failed to fetch|network error/i.test(error.message)
+}
+
+function waitForDeepEditRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve(true)
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
 async function collectStageTextWithRetry(
   deps: DeepChapterEditDeps,
   config: LlmConfig,
   messages: ChatMessage[],
   signal: AbortSignal | undefined,
   requestOverrides: RequestOverrides,
-  timeoutMs: number,
+  timeouts: StageTimeouts,
   stage: DeepChapterEditStage,
   stageName: string,
   retryOnReasoningOnly = true,
 ): Promise<{ text: string; finishReason?: string }> {
   assertNotAborted(signal)
-  try {
-    return await collectStageText(deps, config, messages, signal, requestOverrides, timeoutMs, stage, stageName)
-  } catch (error) {
-    if (signal?.aborted) throw new Error(USER_ABORT_MESSAGE)
-    // 超时不重试——避免无界延长用户等待时间，让准确的中文诊断立即上报
-    if (isTimeoutError(error)) throw error
-    // 非 reasoning-only 错误（网络错误等）直接抛出，已有 isNetworkError 给过中文
-    if (!isReasoningOnlyError(error)) throw error
-    if (!retryOnReasoningOnly) throw error
+  let connectionAttempt = 1
+  let reasoningRetried = false
+  let retryBudget: number | undefined
 
-    // 只剩一种重试场景：reasoning-only 响应 + retryOnReasoningOnly=true
-    deps.onStage?.({ stage, event: "retry", detail: `已自动关闭思考模式重试${stageName}…` })
-
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
     try {
       return await collectStageText(
         deps, config, messages, signal,
-        { ...requestOverrides, reasoning: { mode: "off" } },
-        timeoutMs, stage, `${stageName}重试`,
+        retryBudget === undefined ? requestOverrides : { ...requestOverrides, max_tokens: retryBudget },
+        timeouts, stage, retryBudget === undefined ? stageName : `${stageName}重试`,
       )
-    } catch (retryError) {
+    } catch (error) {
       if (signal?.aborted) throw new Error(USER_ABORT_MESSAGE)
-      if (isReasoningOnlyError(retryError)) {
-        throw new Error(`${stageName}的模型只返回了思考过程，没有返回可执行内容；关闭思考模式重试后仍然失败，已停止写回。`)
+      // 超时不重试——避免无界延长用户等待时间，让准确的中文诊断立即上报
+      if (isTimeoutError(error)) throw error
+
+      // 传输层断连：最多 3 次尝试、2s/4s 退避，用户可见状态；仍失败则抛出中文错误
+      if (isDeepEditConnectionLost(error) && connectionAttempt < DEEP_EDIT_CONNECTION_ATTEMPTS) {
+        const delay = DEEP_EDIT_CONNECTION_DELAYS[connectionAttempt - 1] ?? 4000
+        connectionAttempt += 1
+        deps.onStage?.({ stage, event: "retry", detail: `连接中断，${delay / 1000} 秒后自动重试${stageName}（第 ${connectionAttempt}/${DEEP_EDIT_CONNECTION_ATTEMPTS} 次）…` })
+        if (!(await waitForDeepEditRetry(delay, signal))) throw new Error(USER_ABORT_MESSAGE)
+        continue
       }
-      throw retryError
+
+      // reasoning-only 响应：保持原请求设置并增加结果余量重试一次
+      if (!isReasoningOnlyError(error)) throw error
+      if (!retryOnReasoningOnly || reasoningRetried) {
+        if (retryBudget !== undefined) {
+          throw new Error(`${stageName}的模型只返回了思考过程，没有返回可执行内容；保持思考设置并增加结果余量重试后仍未返回正文，已保留前置产物并停止写回。`)
+        }
+        throw error
+      }
+      reasoningRetried = true
+      const details = isReasoningOnlyResponseError(error) ? error : undefined
+      retryBudget = nextReasoningOutputBudget(config, requestOverrides.max_tokens ?? 16384, details?.outputBudget)
+      deps.onStage?.({ stage, event: "retry", detail: `保持思考设置并增加结果余量重试${stageName}（输出额度 ${retryBudget} token）…` })
     }
   }
 }
@@ -402,7 +476,7 @@ async function collectStageText(
   messages: ChatMessage[],
   signal: AbortSignal | undefined,
   requestOverrides: RequestOverrides,
-  timeoutMs: number,
+  timeouts: { stallMs: number; totalMs: number },
   stage: DeepChapterEditStage,
   stageName: string,
 ): Promise<{ text: string; finishReason?: string }> {
@@ -414,24 +488,66 @@ async function collectStageText(
   // 这样可以彻底避开 new Promise(executor) + setTimeout reject + await then-handler 注册
   // 时序引发的 Node PromiseRejectionHandledWarning / unhandledRejection 噪声。
   const timeoutController = new AbortController()
-  const timeoutId = setTimeout(() => timeoutController.abort(), timeoutMs)
+  // 总时长上限：兜底，防止模型陷入无界思考/输出。
+  const totalTimeoutId = setTimeout(() => timeoutController.abort(), timeouts.totalMs)
   let timedOut = false
+  /** 本次中止是否由「停滞检测」触发（区别于总时长上限） */
+  let stalled = false
   const onTimeoutAbort = () => {
     if (!signal?.aborted) timedOut = true
   }
   timeoutController.signal.addEventListener("abort", onTimeoutAbort, { once: true })
 
   // 合并外部 signal 与阶段超时 signal：任一 abort 都让底层调用感知。
-  const combinedSignal = signal
-    ? combineAbortSignals(signal, timeoutController.signal)
-    : timeoutController.signal
+  // dispose 必须在 cleanup 调用，移除挂在外部 signal 上的监听——否则重试叠加时残留监听器。
+  const combined = combineAbortSignals(signal, timeoutController.signal)
+  const combinedSignal = combined.signal
 
   let contentChars = 0
   let reasoningChars = 0
+  /** 最近一次收到 token（正文或思考）的时刻；停滞检测依据 */
+  let lastActivityAt = Date.now()
+  const stageStartedAt = Date.now()
+
+  // 停滞检测：只有 streamChat 路径能观测 token 活动；collectText 路径看不到中间输出，
+  // 若也做停滞检测会把「模型正常长思考」误判为挂起，因此该路径只保留总时长上限。
+  const tickMs = Math.min(5000, Math.max(500, Math.floor(timeouts.stallMs / 4)))
+  let stallTimerId: ReturnType<typeof setInterval> | undefined
+  let lastProgressAt = stageStartedAt
+  if (deps.streamChat) {
+    stallTimerId = setInterval(() => {
+      if (timeoutController.signal.aborted) return
+      const now = Date.now()
+      if (now - lastActivityAt >= timeouts.stallMs) {
+        stalled = true
+        timeoutController.abort()
+        return
+      }
+      // 长等待期间每 45 秒播报一次进度，避免用户以为挂死（思考也算活动）。
+      if (now - lastProgressAt >= 45_000 && now - stageStartedAt >= 45_000) {
+        lastProgressAt = now
+        const waitedSeconds = Math.round((now - stageStartedAt) / 1000)
+        const activity = reasoningChars > 0 && contentChars === 0
+          ? `模型仍在思考（已思考 ${reasoningChars} 字符）`
+          : contentChars > 0
+            ? `模型仍在输出（已输出 ${contentChars} 字符）`
+            : "等待模型响应"
+        deps.onStage?.({
+          stage,
+          event: "progress",
+          detail: `${stageName}进行中：${activity}，已等待 ${waitedSeconds} 秒…`,
+          contentChars,
+          reasoningChars,
+        })
+      }
+    }, tickMs)
+  }
 
   const cleanup = () => {
-    clearTimeout(timeoutId)
+    clearTimeout(totalTimeoutId)
+    if (stallTimerId !== undefined) clearInterval(stallTimerId)
     timeoutController.signal.removeEventListener("abort", onTimeoutAbort)
+    combined.dispose()
   }
 
   try {
@@ -445,10 +561,12 @@ async function collectStageText(
         onToken: (token) => {
           contentChars += token.length
           content += token
+          lastActivityAt = Date.now()
           deps.onToken?.(token)
         },
         onReasoningToken: (token) => {
           reasoningChars += token.length
+          lastActivityAt = Date.now()
           deps.onReasoningToken?.(token)
         },
         onDone: (info) => {
@@ -466,7 +584,7 @@ async function collectStageText(
 
       if (streamError) throw streamError
       assertNotAborted(signal)
-      if (timedOut) throw buildTimeoutError(stage, stageName, timeoutMs, contentChars, reasoningChars, deps)
+      if (timedOut) throw buildTimeoutError(stage, stageName, timeouts, contentChars, reasoningChars, stalled, deps)
       deps.onStage?.({ stage, event: "end", detail: `${stageName}完成 ✅`, contentChars, reasoningChars })
       return { text: content.trim(), finishReason: streamFinishReason }
     } else {
@@ -479,7 +597,7 @@ async function collectStageText(
     }
 
     assertNotAborted(signal)
-    if (timedOut) throw buildTimeoutError(stage, stageName, timeoutMs, contentChars, reasoningChars, deps)
+    if (timedOut) throw buildTimeoutError(stage, stageName, timeouts, contentChars, reasoningChars, stalled, deps)
     deps.onStage?.({ stage, event: "end", detail: `${stageName}完成 ✅`, contentChars, reasoningChars })
     return { text: content.trim(), finishReason: undefined }
   } catch (err) {
@@ -487,7 +605,7 @@ async function collectStageText(
     if (signal?.aborted) throw new Error(USER_ABORT_MESSAGE)
 
     if (timedOut) {
-      throw buildTimeoutError(stage, stageName, timeoutMs, contentChars, reasoningChars, deps)
+      throw buildTimeoutError(stage, stageName, timeouts, contentChars, reasoningChars, stalled, deps)
     }
 
     if (err instanceof Error && isNetworkError(err)) {
@@ -502,38 +620,64 @@ async function collectStageText(
   }
 }
 
+/** 超时错误标记：让上层（重试判断等）精确识别本模块产生的超时，不靠文案正则。 */
+type StageTimeoutError = Error & { stageTimeout?: true }
+
 function buildTimeoutError(
   stage: DeepChapterEditStage,
   stageName: string,
-  timeoutMs: number,
+  timeouts: { stallMs: number; totalMs: number },
   contentChars: number,
   reasoningChars: number,
+  stalled: boolean,
   deps: DeepChapterEditDeps,
 ): Error {
-  const minutes = Math.round(timeoutMs / 60000)
+  const minutes = Math.max(1, Math.round(timeouts.totalMs / 60000))
+  const stallSeconds = Math.max(1, Math.round(timeouts.stallMs / 1000))
   let detail: string
   let message: string
   if (contentChars === 0 && reasoningChars === 0) {
-    detail = `已连接到模型，但${minutes}分钟内未收到任何响应，可能模型过载或线路不稳定。`
-    message = `${stageName}：已连接到模型，但${minutes}分钟内未收到任何响应，可能模型过载或线路不稳定。`
+    if (stalled) {
+      detail = `已连接到模型，但连续 ${stallSeconds} 秒没有任何输出（含思考），判定为线路或模型侧挂起。`
+      message = `${stageName}：连接后连续 ${stallSeconds} 秒没有任何输出（含思考），已判定挂起并停止写回。请检查网络或在设置中更换模型后重试。`
+    } else {
+      detail = `已连接到模型，但${minutes}分钟内未收到任何响应，可能模型过载或线路不稳定。`
+      message = `${stageName}：已连接到模型，但${minutes}分钟内未收到任何响应，可能模型过载或线路不稳定。`
+    }
   } else if (contentChars === 0 && reasoningChars > 0) {
-    detail = `模型已收到请求并思考（${reasoningChars}字符），但在思考阶段耗时过长，未输出有效内容。`
-    message = `${stageName}：模型在思考阶段耗时过长（已思考${reasoningChars}字符），未输出有效内容，已停止写回。`
+    if (stalled) {
+      // 不是"思考太久"，而是"思考停住了"——这两件事必须区分开，
+      // 否则用户会以为系统不许模型长时间思考。
+      detail = `模型思考到 ${reasoningChars} 字符后连续 ${stallSeconds} 秒没有新输出，判定为思考停住（非思考过久）。`
+      message = `${stageName}：模型思考到 ${reasoningChars} 字符后连续 ${stallSeconds} 秒没有新输出，已判定停住并停止写回。这不是思考字数上限，而是连续无响应；持续输出时不会触发停滞检测，另有 ${minutes} 分钟总时长兜底。`
+    } else {
+      detail = `模型持续思考了约 ${minutes} 分钟（已思考 ${reasoningChars} 字符）仍未输出正文，已达阶段总时长上限。`
+      message = `${stageName}：模型持续思考约 ${minutes} 分钟（已思考 ${reasoningChars} 字符）仍未输出正文，已达总时长上限，已停止写回。建议换用思考更少的模型，或把本次修改拆成更小的范围。`
+    }
   } else {
-    detail = `模型已开始输出但未在${minutes}分钟时限内完成，已停止写回。`
-    message = `${stageName}：模型已开始输出但未在时限内完成，已停止写回。`
+    if (stalled) {
+      detail = `模型已输出 ${contentChars} 字符正文，但连续 ${stallSeconds} 秒没有新内容，判定为挂起。`
+      message = `${stageName}：模型已输出 ${contentChars} 字符，但连续 ${stallSeconds} 秒没有新内容，已判定挂起并停止写回。`
+    } else {
+      detail = `模型已开始输出但未在 ${minutes} 分钟总时长内完成，已停止写回。`
+      message = `${stageName}：模型已开始输出但未在 ${minutes} 分钟总时限内完成，已停止写回。`
+    }
   }
   deps.onStage?.({ stage, event: "timeout", detail, contentChars, reasoningChars })
-  return new Error(message)
+  const error = new Error(message) as StageTimeoutError
+  error.stageTimeout = true
+  return error
 }
 
 function isReasoningOnlyError(error: unknown): boolean {
-  return error instanceof Error && REASONING_ONLY_ERROR.test(error.message)
+  return isReasoningOnlyResponseError(error) || (error instanceof Error && REASONING_ONLY_ERROR.test(error.message))
 }
 
 function isTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
-  return /未收到任何响应|思考阶段耗时过长|未在.*分钟时限内完成|超过.*分钟/.test(error.message)
+  if ((error as StageTimeoutError).stageTimeout === true) return true
+  // 文案回退：兼容外部传入的既有超时错误（如 llm-client 的首字超时）。
+  return /未收到任何响应|没有任何输出|思考阶段|没有新输出|没有新内容|未在.*(?:分钟|时限)内完成|超过.*分钟/.test(error.message)
 }
 
 function isNetworkError(error: unknown): boolean {
@@ -545,10 +689,13 @@ function assertNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error(USER_ABORT_MESSAGE)
 }
 
-function combineAbortSignals(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+function combineAbortSignals(...signals: Array<AbortSignal | undefined>): {
+  signal: AbortSignal | undefined
+  dispose: () => void
+} {
   const activeSignals = signals.filter(Boolean) as AbortSignal[]
-  if (activeSignals.length === 0) return undefined
-  if (activeSignals.length === 1) return activeSignals[0]
+  if (activeSignals.length === 0) return { signal: undefined, dispose: () => {} }
+  if (activeSignals.length === 1) return { signal: activeSignals[0], dispose: () => {} }
   const controller = new AbortController()
   const abort = () => controller.abort()
   for (const activeSignal of activeSignals) {
@@ -558,5 +705,10 @@ function combineAbortSignals(...signals: Array<AbortSignal | undefined>): AbortS
     }
     activeSignal.addEventListener("abort", abort, { once: true })
   }
-  return controller.signal
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const activeSignal of activeSignals) activeSignal.removeEventListener("abort", abort)
+    },
+  }
 }

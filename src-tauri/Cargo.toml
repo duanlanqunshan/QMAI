@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "llm-wiki"
-version = "2.2.20"
+version = "2.2.21"
 description = "LLM Wiki - A personal knowledge base for LLM concepts"
 authors = []
 edition = "2021"

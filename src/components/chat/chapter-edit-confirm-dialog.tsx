@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Dialog,
   DialogContent,
@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { getStore } from "@/lib/web-store"
+import { diffLinesToRows, type DiffRow } from "@/lib/text-diff"
 
 export type ChapterEditConfirmItem = {
   chapterNumber: number
@@ -24,6 +25,64 @@ const DEFAULT_HEIGHT = 560
 const MIN_WIDTH = 600
 const MIN_HEIGHT = 400
 const SIZE_STATE_ACTIVE = "active"
+
+type ViewMode = "diff" | "split"
+
+/** 对比高亮视图的单行渲染（2026-11-10）：新增高亮、删除删除线、行内修改字符级交错。 */
+function DiffRowLine({ row }: { row: DiffRow }) {
+  if (row.kind === "added") {
+    return (
+      <div
+        data-kind="added"
+        className="px-3 py-0.5 whitespace-pre-wrap break-words bg-emerald-500/15 text-emerald-100"
+      >
+        {row.modifiedText ?? ""}
+      </div>
+    )
+  }
+  if (row.kind === "removed") {
+    return (
+      <div
+        data-kind="removed"
+        className="px-3 py-0.5 whitespace-pre-wrap break-words bg-rose-500/10 text-rose-300/70 line-through"
+      >
+        {row.originalText ?? ""}
+      </div>
+    )
+  }
+  if (row.kind === "changed") {
+    return (
+      <div data-kind="changed" className="px-3 py-0.5 whitespace-pre-wrap break-words">
+        {(row.segments ?? []).map((seg, index) =>
+          seg.kind === "same" ? (
+            <span key={index}>{seg.text}</span>
+          ) : seg.kind === "del" ? (
+            <span
+              key={index}
+              data-seg-kind="del"
+              className="bg-rose-500/15 text-rose-300/80 line-through"
+            >
+              {seg.text}
+            </span>
+          ) : (
+            <span
+              key={index}
+              data-seg-kind="add"
+              className="bg-emerald-500/20 text-emerald-100"
+            >
+              {seg.text}
+            </span>
+          ),
+        )}
+      </div>
+    )
+  }
+  return (
+    <div className="px-3 py-0.5 whitespace-pre-wrap break-words opacity-80">
+      {row.modifiedText ?? ""}
+    </div>
+  )
+}
 
 type SizeState = {
   w: number
@@ -52,6 +111,8 @@ export function ChapterEditConfirmDialog({
 }) {
   const [size, setSize] = useState<SizeState>({ w: DEFAULT_WIDTH, h: DEFAULT_HEIGHT })
   const [activeChapter, setActiveChapter] = useState<number>(() => items[0]?.chapterNumber ?? 0)
+  // 视图模式：默认「对比高亮」（新增高亮 + 删除删除线的合并视图）；可切回双栏对照
+  const [viewMode, setViewMode] = useState<ViewMode>("diff")
 
   const dragRef = useRef<{
     pointerId: number
@@ -85,6 +146,10 @@ export function ChapterEditConfirmDialog({
   }, [open, items])
 
   const activeItem = items.find((i) => i.chapterNumber === activeChapter) ?? items[0]
+  const diffRows = useMemo(
+    () => (activeItem ? diffLinesToRows(activeItem.originalContent, activeItem.modifiedContent) : []),
+    [activeItem],
+  )
 
   const persistSize = useCallback(async (next: SizeState) => {
     try {
@@ -194,37 +259,80 @@ export function ChapterEditConfirmDialog({
         )}
 
         {activeItem && (
-          <div className="flex flex-col px-4 pb-2 text-xs text-muted-foreground">
-            <span data-testid="diff-summary">
-              第 {activeItem.chapterNumber} 章 · 新增 {activeItem.addedLines} 行 / 删除 {activeItem.removedLines} 行
-            </span>
+          <div className="flex flex-col gap-1 px-4 pb-2 text-xs text-muted-foreground">
+            <div className="flex items-center justify-between gap-2">
+              <span data-testid="diff-summary">
+                第 {activeItem.chapterNumber} 章 · 新增 {activeItem.addedLines} 行 / 删除 {activeItem.removedLines} 行
+              </span>
+              <div className="flex gap-1">
+                <button
+                  type="button"
+                  data-testid="view-toggle-diff"
+                  onClick={() => setViewMode("diff")}
+                  className={
+                    "px-2 py-0.5 rounded-md border transition-colors " +
+                    (viewMode === "diff"
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-background border-border hover:bg-muted/40")
+                  }
+                >
+                  对比高亮
+                </button>
+                <button
+                  type="button"
+                  data-testid="view-toggle-split"
+                  onClick={() => setViewMode("split")}
+                  className={
+                    "px-2 py-0.5 rounded-md border transition-colors " +
+                    (viewMode === "split"
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-background border-border hover:bg-muted/40")
+                  }
+                >
+                  双栏对照
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
-        <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-2 gap-2 px-4 pb-2 overflow-hidden">
-          <div className="flex flex-col min-h-0 rounded-md border bg-emerald-50/40 dark:bg-emerald-950/10">
-            <div className="px-3 py-1.5 text-xs font-medium text-foreground/80 border-b">
-              修改后
-            </div>
-            <pre
-              data-testid="modified-pre"
-              className="flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap break-words px-3 py-2 text-xs leading-6 font-mono bg-background rounded-b-md"
+        {viewMode === "diff" ? (
+          <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-2">
+            <div
+              data-testid="diff-view"
+              className="rounded-md border bg-background font-mono text-xs leading-6"
             >
-              {activeItem?.modifiedContent ?? ""}
-            </pre>
-          </div>
-          <div className="flex flex-col min-h-0 rounded-md border bg-muted/20">
-            <div className="px-3 py-1.5 text-xs font-medium text-foreground/80 border-b">
-              原始内容
+              {diffRows.map((row, index) => (
+                <DiffRowLine key={index} row={row} />
+              ))}
             </div>
-            <pre
-              data-testid="original-pre"
-              className="flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap break-words px-3 py-2 text-xs leading-6 font-mono bg-background rounded-b-md"
-            >
-              {activeItem?.originalContent ?? ""}
-            </pre>
           </div>
-        </div>
+        ) : (
+          <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-2 gap-2 px-4 pb-2 overflow-hidden">
+            <div className="flex flex-col min-h-0 rounded-md border bg-emerald-50/40 dark:bg-emerald-950/10">
+              <div className="px-3 py-1.5 text-xs font-medium text-foreground/80 border-b">
+                修改后
+              </div>
+              <pre
+                data-testid="modified-pre"
+                className="flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap break-words px-3 py-2 text-xs leading-6 font-mono bg-background rounded-b-md"
+              >
+                {activeItem?.modifiedContent ?? ""}
+              </pre>
+            </div>
+            <div className="flex flex-col min-h-0 rounded-md border bg-muted/20">
+              <div className="px-3 py-1.5 text-xs font-medium text-foreground/80 border-b">
+                原始内容
+              </div>
+              <pre
+                data-testid="original-pre"
+                className="flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap break-words px-3 py-2 text-xs leading-6 font-mono bg-background rounded-b-md"
+              >
+                {activeItem?.originalContent ?? ""}
+              </pre>
+            </div>
+          </div>
+        )}
 
         <DialogFooter className="px-4 py-2 sm:justify-center">
           <Button

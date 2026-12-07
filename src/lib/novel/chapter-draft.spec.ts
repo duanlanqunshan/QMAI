@@ -39,6 +39,31 @@ describe("buildChapterDraftContent", () => {
     expect(out).toContain("# 第3章\n\n正文内容")
   })
 
+  it("无章号自定义 H1 不再补裸章号或形成双标题", () => {
+    const out = buildChapterDraftContent({
+      chapterNumber: 3,
+      cleanedContent: "# 雨夜旧屋\n\n正文内容",
+      extractedTitle: "雨夜旧屋",
+      created: CREATED,
+    })
+
+    expect(out).toContain('title: "雨夜旧屋"')
+    expect(out).not.toContain("# 第3章")
+    expect(out.match(/^# /gm) ?? []).toHaveLength(1)
+  })
+
+  it("无章号自定义 H1 可同步到 frontmatter，即使未单独提取标题", () => {
+    const out = buildChapterDraftContent({
+      chapterNumber: 3,
+      cleanedContent: "# 雨夜旧屋\n\n正文内容",
+      extractedTitle: null,
+      created: CREATED,
+    })
+
+    expect(out).toContain('title: "雨夜旧屋"')
+    expect(out).not.toContain('title: "第3章"')
+  })
+
   it("最终草稿绝不携带思考过程(章节人物书)", () => {
     const out = buildChapterDraftContent({
       chapterNumber: 3,

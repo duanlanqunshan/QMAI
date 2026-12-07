@@ -230,6 +230,107 @@ describe("context data sources helpers", () => {
     expect(bios).toContain("身份：第二视角系统创始人")
     expect(bios).toContain("33岁")
   })
+
+  it("人物小传支持「陆衡·人物基础设定」这类描述性标题", async () => {
+    mockedListDirectory.mockResolvedValue([
+      { name: "人物小传", path: "/Novel/wiki/outlines/人物小传", is_dir: true, children: [
+        { name: "陆衡·人物基础设定.md", path: "/Novel/wiki/outlines/人物小传/陆衡·人物基础设定.md", is_dir: false },
+        { name: "顾观星：最终的旧秩序守门者.md", path: "/Novel/wiki/outlines/人物小传/顾观星：最终的旧秩序守门者.md", is_dir: false },
+      ] },
+    ] as never)
+    mockedReadFile.mockImplementation(async (path) => {
+      if (String(path).includes("陆衡")) {
+        return "---\ntitle: 陆衡·人物基础设定\n---\n\n# 陆衡·人物基础设定\n\n【基础信息】\n穿越者，原身为白烬城收尸人。"
+      }
+      return "---\ntitle: 顾观星：最终的旧秩序守门者\n---\n\n# 顾观星\n\n【基础信息】\n旧秩序守门者。"
+    })
+    const scope = {
+      ...createScope(["陆衡"]),
+      isEmpty: () => false,
+      has: (type: string) => type === "character",
+    } as never
+
+    const bios = await characterBioDataSource.load({
+      projectPath: "/Novel",
+      task: "生成第2章",
+      chapterNumber: 2,
+      entityScope: scope,
+      config: {
+        recentSummaryWindow: 8,
+        searchTopK: 5,
+        snapshotLookback: 3,
+        revisionFeedbackWindowConfig: {},
+      },
+    })
+
+    expect(bios).toContain("陆衡·人物基础设定")
+    expect(bios).toContain("穿越者，原身为白烬城收尸人")
+    expect(bios).not.toContain("顾观星")
+  })
+
+  it("人物小传保留普通 Markdown 标题、列表与段落，不再静默丢弃", async () => {
+    mockedListDirectory.mockResolvedValue([
+      { name: "人物小传", path: "/Novel/wiki/outlines/人物小传", is_dir: true, children: [
+        { name: "陆衡.md", path: "/Novel/wiki/outlines/人物小传/陆衡.md", is_dir: false },
+      ] },
+    ] as never)
+    mockedReadFile.mockResolvedValue(
+      "---\ntitle: 陆衡\n---\n\n# 陆衡\n\n## 核心身份\n\n- 姓名：陆衡\n- 身份：穿越者与原身并存\n\n## 行为边界\n\n不轻易暴露穿越秘密。",
+    )
+    const scope = {
+      ...createScope(["陆衡"]),
+      isEmpty: () => false,
+      has: (type: string) => type === "character",
+    } as never
+
+    const bios = await characterBioDataSource.load({
+      projectPath: "/Novel",
+      task: "生成第2章",
+      chapterNumber: 2,
+      entityScope: scope,
+      config: {
+        recentSummaryWindow: 8,
+        searchTopK: 5,
+        snapshotLookback: 3,
+        revisionFeedbackWindowConfig: {},
+      },
+    })
+
+    expect(bios).toContain("身份：穿越者与原身并存")
+    expect(bios).toContain("不轻易暴露穿越秘密")
+  })
+
+  it("核心人物一览等汇总资料按正文中的本章人物匹配", async () => {
+    mockedListDirectory.mockResolvedValue([
+      { name: "人物小传", path: "/Novel/wiki/outlines/人物小传", is_dir: true, children: [
+        { name: "核心人物一览.md", path: "/Novel/wiki/outlines/人物小传/核心人物一览.md", is_dir: false },
+      ] },
+    ] as never)
+    mockedReadFile.mockResolvedValue(
+      "---\ntitle: 核心人物一览\n---\n\n# 核心人物一览\n\n## 陆衡\n\n- 身份：穿越者\n- 当前目标：在白烬城立足\n\n## 穆玄策\n\n- 身份：白烬城城主",
+    )
+    const scope = {
+      ...createScope(["陆衡"]),
+      isEmpty: () => false,
+      has: (type: string) => type === "character",
+    } as never
+
+    const bios = await characterBioDataSource.load({
+      projectPath: "/Novel",
+      task: "生成第2章",
+      chapterNumber: 2,
+      entityScope: scope,
+      config: {
+        recentSummaryWindow: 8,
+        searchTopK: 5,
+        snapshotLookback: 3,
+        revisionFeedbackWindowConfig: {},
+      },
+    })
+
+    expect(bios).toContain("核心人物一览")
+    expect(bios).toContain("当前目标：在白烬城立足")
+  })
 })
 
 function createScope(characters: string[]) {

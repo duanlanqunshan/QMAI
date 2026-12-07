@@ -60,6 +60,176 @@ describe("chapter edit patches", () => {
     expect(result.truncated).toBe(true)
   })
 
+  it("解析模型把 SEARCH 写在标记同行、且闭合标记退化成 REPLACE 的补丁", () => {
+    // 用户实测：模型输出 <<<<<<< SEARCH“原文”说… / “改文”说… / REPLACE，
+    // 没有标准的独立 ======= 与 >>>>>>> REPLACE 行，但两行文本可明确对照。
+    const result = parseChapterEditPatches(`【第2章】
+<<<<<<< SEARCH“白灰墙后是个废料场”他说，“天亮我带你们看。”
+“白灰墙后是个废料场”她说，“天亮我带你们看。”
+REPLACE`)
+
+    expect(result.patches).toEqual([{
+      chapterNumber: 2,
+      search: "“白灰墙后是个废料场”他说，“天亮我带你们看。”",
+      replacement: "“白灰墙后是个废料场”她说，“天亮我带你们看。”",
+    }])
+  })
+
+  it("标准块解析成功时不启用 loose 兜底，避免混入畸形文本", () => {
+    const result = parseChapterEditPatches(`【第2章】
+<<<<<<< SEARCH
+旧对白
+=======
+新对白
+>>>>>>> REPLACE
+
+【第3章】
+<<<<<<< SEARCH“原文”他说
+“改文”她说
+REPLACE`)
+    expect(result.patches).toEqual([{ chapterNumber: 2, search: "旧对白", replacement: "新对白" }])
+    expect(result.truncated).toBe(true)
+  })
+
+  it("解析用户实测的畸形格式：标记后空行 + 全角空格缩进 + ======= + 裸 REPLACE", () => {
+    const result = parseChapterEditPatches(`【第2章】
+
+<<<<<<< SEARCH
+
+　　“不知道？七具尸里有你一个会喘气的，你跟我说不知道？”
+
+=======
+
+　　“不知道？七张回签，八具尸，还多出你一个会喘气的，你跟我说不知道？”
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+　　“城西有的是白石粉。”他说，“风刮上去的。”
+
+=======
+
+　　“城西有的是白石粉。”她说，“风刮上去的。”
+
+REPLACE`)
+    expect(result.patches).toEqual([
+      {
+        chapterNumber: 2,
+        search: "“不知道？七具尸里有你一个会喘气的，你跟我说不知道？”",
+        replacement: "“不知道？七张回签，八具尸，还多出你一个会喘气的，你跟我说不知道？”",
+      },
+      {
+        chapterNumber: 2,
+        search: "“城西有的是白石粉。”他说，“风刮上去的。”",
+        replacement: "“城西有的是白石粉。”她说，“风刮上去的。”",
+      },
+    ])
+    expect(result.truncated).toBe(false)
+  })
+
+  it("解析无缩进、无全角空格的 7 处畸形补丁（用户逐字输入）", () => {
+    const result = parseChapterEditPatches(`仅修改第2章，第1章（final）不动。
+
+【第2章】
+
+<<<<<<< SEARCH
+
+“不知道？七具尸里有你一个会喘气的，你跟我说不知道？”
+
+=======
+
+“不知道？七张回签，八具尸，还多出你一个会喘气的，你跟我说不知道？”
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+“城西有的是白石粉。”他说，“风刮上去的。”
+
+=======
+
+“城西有的是白石粉。”她说，“风刮上去的。”
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+杂役看看他，又看看陆衡，没再催。
+
+=======
+
+杂役看看她，又看看陆衡，没再催。
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+“封条对错位，后轴多了路线外的泥，后门有新拖痕。”陆衡看着他，“三件都能复看。”
+
+=======
+
+“封条对错位，后轴多了路线外的泥，后门有新拖痕。”陆衡看着她，“三件都能复看。”
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+半晌，他忽然骂了一声。
+
+=======
+
+半晌，她忽然骂了一声。
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+他终于把运尸杆收了回去。
+
+=======
+
+她终于把运尸杆收了回去。
+
+REPLACE
+
+【第2章】
+
+<<<<<<< SEARCH
+
+“白灰墙后是个废料场，我知道门朝哪边。”他说，“先讲明白，我是要把停结的钱拿回来，不是替他作保。”
+
+=======
+
+“白灰墙后是个废料场，我知道门朝哪边。”她说，“先讲明白，我是要把停结的钱拿回来，不是替他作保。”
+
+REPLACE`)
+    expect(result.patches).toHaveLength(7)
+    expect(result.loose).toBe(true)
+    expect(result.patches[0]).toEqual({
+      chapterNumber: 2,
+      search: "“不知道？七具尸里有你一个会喘气的，你跟我说不知道？”",
+      replacement: "“不知道？七张回签，八具尸，还多出你一个会喘气的，你跟我说不知道？”",
+    })
+    expect(result.patches[6]).toEqual({
+      chapterNumber: 2,
+      search: "“白灰墙后是个废料场，我知道门朝哪边。”他说，“先讲明白，我是要把停结的钱拿回来，不是替他作保。”",
+      replacement: "“白灰墙后是个废料场，我知道门朝哪边。”她说，“先讲明白，我是要把停结的钱拿回来，不是替他作保。”",
+    })
+  })
+
   it("marks output fully without any closed block as truncated and empty", () => {
     // 仅有 SEARCH 开头，没有任何 REPLACE 闭合 → patches 空 + truncated=true
     const result = parseChapterEditPatches(`【第1章】

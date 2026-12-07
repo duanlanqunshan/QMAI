@@ -644,6 +644,7 @@ function normalizeNovelConfig(
     extractLlm: normalizeNovelTaskLlm(config.extractLlm),
     materialImportLlm: normalizeNovelTaskLlm(config.materialImportLlm),
     deepChapterEnabled: config.deepChapterEnabled ?? DEFAULT_NOVEL_CONFIG.deepChapterEnabled,
+    deepTwoSegmentMode: config.deepTwoSegmentMode ?? DEFAULT_NOVEL_CONFIG.deepTwoSegmentMode,
   }
 }
 

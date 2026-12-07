@@ -4,6 +4,8 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { isChapterPage, isFinalChapter, parseChapterNumber } from "./chapter-meta"
 import { DEFAULT_LLM_REQUEST_TIMEOUT_MS, streamChat, type StreamCallbacks } from "@/lib/llm-client"
+import { nextReasoningOutputBudget, resolveGenerationBudget } from "@/lib/generation-budget"
+import { isReasoningOnlyResponseError } from "@/lib/llm-errors"
 import type { ChatMessage } from "@/lib/llm-providers"
 import { getOutputLanguage, buildLanguageReminder } from "@/lib/output-language"
 import type { LlmConfig } from "@/stores/wiki-store"
@@ -18,6 +20,88 @@ import { mergeSnapshotTimeline } from "./timeline"
 import { buildStructuredMemoryDocuments, isValidMemorySnapshot } from "./memory-rebuild"
 import { clearGraphCache } from "@/lib/graph-relevance"
 import { resolveNovelModel } from "./model-resolver"
+
+// ---------------------------------------------------------------------------
+// AI 伏笔登记册（2026-11-10 P2）：把摄取过程中登记的伏笔同步为
+// wiki/outlines/伏笔计划/AI登记-伏笔.md —— 伏笔计划目录在写作白名单内，
+// 该文件随之进入每一章的上下文，解决「生成过程中即兴埋的伏笔随快照窗口滑出」的问题。
+// 数据源以 .novel/foreshadowing-tracker.json 为准，文件每次摄取后整体重建。
+// ---------------------------------------------------------------------------
+
+export interface AiForeshadowingRegistryItem {
+  name: string
+  description: string
+  status: string
+  plantedChapter: number
+  advancedChapters?: number[]
+  resolvedChapter?: number
+}
+
+export function renderAiForeshadowingRegistry(items: AiForeshadowingRegistryItem[], generatedAt: string): string {
+  // 同名条目去重（模型可能跨章重复登记同一伏笔），保留首条（最早埋设）
+  const seen = new Set<string>()
+  const deduped: AiForeshadowingRegistryItem[] = []
+  for (const item of items) {
+    const key = item.name.replace(/\s+/g, "")
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    deduped.push(item)
+  }
+  const open = deduped.filter((item) => item.status !== "resolved")
+  const resolved = deduped.filter((item) => item.status === "resolved")
+  const line = (item: AiForeshadowingRegistryItem): string => {
+    const planted = `埋设 第${item.plantedChapter}章`
+    const advanced = item.status !== "resolved" && item.advancedChapters && item.advancedChapters.length > 0
+      ? ` · 最近推进 第${item.advancedChapters[item.advancedChapters.length - 1]!}章`
+      : ""
+    const resolvedMark = item.status === "resolved" && item.resolvedChapter
+      ? ` · 已回收 第${item.resolvedChapter}章`
+      : ""
+    const desc = item.description.trim()
+    return `- [${planted}${advanced}${resolvedMark}] ${item.name}${desc ? `——${desc}` : ""}`
+  }
+  return [
+    "---",
+    "type: outline",
+    'title: "AI登记-伏笔"',
+    'outline_folder: "伏笔计划"',
+    'sources: ["章节摄取自动登记"]',
+    `imported_at: ${generatedAt}`,
+    "---",
+    "",
+    "# AI登记-伏笔",
+    "",
+    "> 本文件由章节摄取自动生成与维护（数据源：小说记忆库的伏笔追踪记录），每次摄取后整体重建。",
+    "> 记录生成过程中登记的跨章伏笔；回收后自动移入「已回收」。手动修改会被下次摄取覆盖；",
+    "> 如需永久移除某条，请在对应章节正文中完成回收，或直接编辑 .novel/foreshadowing-tracker.json。",
+    "",
+    "## 未回收",
+    "",
+    open.length > 0 ? open.map(line).join("\n") : "（暂无未回收伏笔）",
+    "",
+    "## 已回收",
+    "",
+    resolved.length > 0 ? resolved.map(line).join("\n") : "（暂无）",
+    "",
+  ].join("\n")
+}
+
+async function syncAiForeshadowingRegistryFile(projectPath: string, store: ForeshadowingStore): Promise<void> {
+  const pp = normalizePath(projectPath)
+  const outlinesRoot = `${pp}/wiki/outlines`
+  await createDirectory(outlinesRoot).catch(() => {})
+  // 定位既有的伏笔计划目录（目录名可能经过安全化处理），找不到则使用标准名
+  let targetDir = `${outlinesRoot}/伏笔计划`
+  try {
+    const tree = await listDirectory(outlinesRoot)
+    const matched = tree.find((node) => node.is_dir && (node.name.includes("伏笔计划") || node.name.includes("伏笔")))
+    if (matched?.name) targetDir = `${outlinesRoot}/${matched.name}`
+  } catch {
+    // 目录尚不存在：使用标准名，createDirectory 兜底
+  }
+  await createDirectory(targetDir).catch(() => {})
+  await writeFileAtomic(`${targetDir}/AI登记-伏笔.md`, renderAiForeshadowingRegistry(store.items, new Date().toISOString()))
+}
 
 export interface ValidationWarning {
   type: "entity_new" | "canon_conflict"
@@ -295,6 +379,7 @@ export interface IngestResult {
 export async function ingestChapter(
   projectPath: string,
   chapterPath: string,
+  options?: { onStatus?: (message: string) => void },
 ): Promise<IngestResult> {
   const pp = normalizePath(projectPath)
   const novelMode = useWikiStore.getState().novelMode
@@ -321,7 +406,7 @@ export async function ingestChapter(
   }
   const body = parsed.body
 
-  const extractedSnapshot = await extractSnapshotWithLLM(chapterNumber, body, runtimeLlmConfig, { projectPath: pp })
+  const extractedSnapshot = await extractSnapshotWithLLM(chapterNumber, body, runtimeLlmConfig, { projectPath: pp, onStatus: options?.onStatus })
   const snapshot = extractedSnapshot ? canonicalizeSnapshotCharacters(extractedSnapshot) : null
 
   if (!snapshot) {
@@ -479,6 +564,13 @@ export async function ingestChapter(
       }
       existingForeshadows.lastUpdated = new Date().toISOString()
       await saveForeshadowingTracker(pp, existingForeshadows)
+      // P2：把追踪记录同步为伏笔计划目录下的「AI登记-伏笔.md」，
+      // 让生成过程中登记的跨章伏笔进入每一章的写作上下文（伏笔计划在白名单内）。
+      try {
+        await syncAiForeshadowingRegistryFile(pp, existingForeshadows)
+      } catch (err) {
+        console.warn("[Chapter Ingest] AI 伏笔登记册同步失败:", err instanceof Error ? err.message : err)
+      }
     } catch (err) {
       console.warn("[Chapter Ingest] Foreshadowing update failed:", err instanceof Error ? err.message : err)
     }
@@ -890,12 +982,13 @@ async function extractSnapshotOnce(
   chapterBody: string,
   llmConfig: LlmConfig,
   rawOutputs: string[],
+  outputBudget: number,
 ): Promise<ChapterSnapshot | null> {
   const outputLang = getOutputLanguage()
   const langReminder = buildLanguageReminder(outputLang)
 
   const systemPrompt = `你是一个专业的小说编辑助手。你的任务是从给定的章节正文中提取结构化信息。
-请严格按照 JSON 格式输出，不要输出任何其他内容。
+请严格按照 JSON 格式输出，不要输出任何其他内容。直接给出 JSON 结果，不要展示分析或推理过程，不要长篇思考。
 ${langReminder}`
 
   const userPrompt = `请从以下章节中提取结构化信息，输出 JSON：
@@ -996,7 +1089,7 @@ ${chapterBody.slice(0, 8000)}
       messages,
       callbacks,
       AbortSignal.timeout(DEFAULT_LLM_REQUEST_TIMEOUT_MS),
-      { reasoning: { mode: "off" }, max_tokens: 8192 },
+      { reasoning: { mode: "off" }, max_tokens: outputBudget },
     )
     if (streamError) throw streamError
 
@@ -1044,37 +1137,61 @@ ${chapterBody.slice(0, 8000)}
   }
 }
 
+/** 断连/瞬时网络错误识别（与"只返回思考"区分开——后者走增额，不算断连）。 */
+function isTransientConnectionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (isReasoningOnlyResponseError(error)) return false
+  return /connection lost|during streaming|fetch failed|econnreset|etimedout|econnrefused|socket hang up|network error|network request failed|failed to fetch/i.test(error.message)
+}
+
 export async function extractSnapshotWithLLM(
   chapterNumber: number,
   chapterBody: string,
   llmConfig: LlmConfig,
-  diagnostics?: { projectPath?: string },
+  diagnostics?: { projectPath?: string; onStatus?: (message: string) => void },
 ): Promise<ChapterSnapshot | null> {
   const rawOutputs: string[] = []
-  try {
-    return await extractSnapshotOnce(chapterNumber, chapterBody, llmConfig, rawOutputs)
-  } catch (firstErr) {
-    console.warn(
-      "[Chapter Ingest] 快照提取失败，自动重试一次:",
-      firstErr instanceof Error ? firstErr.message : firstErr,
-    )
+  const onStatus = diagnostics?.onStatus
+  // 提取是单次结构化 JSON 任务，不适合分段续写。额度取中间档 16384：
+  // 8192 会被思考型模型的"思考"耗尽而无正文；32768 大额叠加默认思考档会触发 NIM 端点断连
+  // （Connection lost during streaming，见 material-analyze 实测教训）。16384 够"思考+正文"且不触发大额度不稳定。
+  const initialBudget = resolveGenerationBudget(llmConfig, 16384).initial
+  let budget = initialBudget
+  // 断连自动重试：网络/端点抖动多为瞬时，最多 3 次尝试，带退避；思考-only 增额重试。状态经 onStatus 透出给 UI。
+  const maxAttempts = 3
+  let lastError: unknown = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await extractSnapshotOnce(chapterNumber, chapterBody, llmConfig, rawOutputs)
-    } catch (retryErr) {
-      console.error("[Chapter Ingest] Failed to extract snapshot (after retry):", retryErr)
-      const logPath = diagnostics?.projectPath
-        ? await writeIngestFailureLog(diagnostics.projectPath, {
-          chapterNumber,
-          outputs: rawOutputs,
-          errors: [firstErr, retryErr],
-        })
-        : null
-      const baseMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
-      const modelLabel = llmConfig.model?.trim() ? `（提取模型：${llmConfig.model.trim()}）` : ""
-      const logLabel = logPath ? `。诊断日志：${logPath}` : ""
-      throw new Error(`${baseMsg}${modelLabel}${logLabel}`)
+      if (attempt === 1) onStatus?.("正在提取章节记忆…")
+      return await extractSnapshotOnce(chapterNumber, chapterBody, llmConfig, rawOutputs, budget)
+    } catch (err) {
+      lastError = err
+      if (attempt >= maxAttempts) break
+      if (isReasoningOnlyResponseError(err)) {
+        // 只返回思考（思考型模型额度耗尽）：增额重试，给思考与正文留出空间（与模型名无关）。
+        budget = nextReasoningOutputBudget(llmConfig, budget, err.outputBudget)
+        onStatus?.(`模型只返回思考、没有正文，已增加输出额度，正在重试（第 ${attempt + 1}/${maxAttempts} 次）…`)
+      } else if (isTransientConnectionError(err)) {
+        onStatus?.(`连接中断，${attempt * 2} 秒后自动重试（第 ${attempt + 1}/${maxAttempts} 次）…`)
+        await new Promise((resolve) => setTimeout(resolve, attempt * 2000))
+      } else {
+        onStatus?.(`提取失败，正在重试（第 ${attempt + 1}/${maxAttempts} 次）…`)
+      }
     }
   }
+
+  console.error("[Chapter Ingest] Failed to extract snapshot (after retries):", lastError)
+  const logPath = diagnostics?.projectPath
+    ? await writeIngestFailureLog(diagnostics.projectPath, {
+      chapterNumber,
+      outputs: rawOutputs,
+      errors: [lastError],
+    })
+    : null
+  const baseMsg = lastError instanceof Error ? lastError.message : String(lastError)
+  const modelLabel = llmConfig.model?.trim() ? `（提取模型：${llmConfig.model.trim()}）` : ""
+  const logLabel = logPath ? `。诊断日志：${logPath}` : ""
+  throw new Error(`${baseMsg}${modelLabel}${logLabel}`)
 }
 
 function snapshotToMarkdown(snapshot: ChapterSnapshot): string {

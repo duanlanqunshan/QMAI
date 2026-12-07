@@ -1,6 +1,7 @@
 import { create } from "zustand"
 import type { ChatMessage } from "@/lib/llm-client"
 import i18n from "@/i18n"
+import type { ChapterQualityStatus } from "@/lib/novel/chapter-quality"
 
 export interface Conversation {
   id: string
@@ -38,6 +39,8 @@ export interface DisplayMessage {
   taskLabel?: string
   references?: MessageReference[]  // pages cited in this response, saved at creation time
   contextReport?: MessageContextReport
+  /** 仅章节生成消息使用：审稿/终稿复核的真实状态，不依赖正文里的提示文案推断。 */
+  chapterQuality?: ChapterQualityStatus
   discarded?: boolean
 }
 
@@ -68,7 +71,7 @@ interface ChatState {
   setStreaming: (streaming: boolean) => void
   setStreamingContent: (content: string) => void
   appendStreamToken: (token: string) => void
-  finalizeStream: (content: string, references?: MessageReference[], contextReport?: MessageContextReport) => void
+  finalizeStream: (content: string, references?: MessageReference[], contextReport?: MessageContextReport, chapterQuality?: ChapterQualityStatus) => void
   setMode: (mode: ChatState["mode"]) => void
   setIngestSource: (path: string | null) => void
   clearMessages: () => void
@@ -202,7 +205,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       streamingContent: state.streamingContent + token,
     })),
 
-  finalizeStream: (content, references, contextReport) =>
+  finalizeStream: (content, references, contextReport, chapterQuality) =>
     set((state) => {
       const { activeConversationId, conversations } = state
       if (!activeConversationId) {
@@ -220,6 +223,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         conversationId: activeConversationId,
         references,
         contextReport,
+        chapterQuality,
       }
 
       return {

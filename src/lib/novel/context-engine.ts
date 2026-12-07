@@ -29,6 +29,7 @@ const SECTION_PRIORITY: Record<string, number> = {
   "角色灵魂": 9,
   "当前伏笔状态": 10,
   "时间线": 11,
+  "关键名词表": 12,
   "角色认知状态": 12,
   "相关地点/组织/物品": 13,
   "相关记忆检索": 14,
@@ -51,6 +52,8 @@ export interface ContextPack {
   foreshadowingStates: string
   timeline: string
   terminologyGuard: string
+  /** 关键名词表直读通道（2026-11-09 阶段3 D3）：仿 characterBioDataSource 直读分组文件 */
+  keyTerms?: string
   relatedSettings: string
   canonRules: string
   characterBios: string
@@ -89,14 +92,7 @@ export function buildContextPromptForBudget(pack: ContextPack, characterBudget?:
   return {
     ...report,
     prompt: report.prompt.slice(0, characterBudget),
-    items: createContextPromptReportItems(
-      FIELD_CONFIGS.flatMap((config) => {
-        const content = pack[config.fieldKey] as string | string[]
-        const hasContent = Array.isArray(content) ? content.length > 0 : Boolean(content)
-        return hasContent ? [{ title: i18n.t(config.titleKey), content }] : []
-      }),
-      report.prompt.slice(0, characterBudget),
-    ),
+    items: report.items,
   }
 }
 
@@ -228,15 +224,9 @@ async function buildContextPackFromRawData(
   const previousChapterEnding = rawData.snapshots.previousChapterEnding 
     || rawData.fallbackPreviousEnding
   
-  const characterStates = joinNonEmpty([
-    rawData.snapshots.characterStates, 
-    rawData.fallbackCharacterStates
-  ], "\n\n")
-  
-  const timeline = joinNonEmpty([
-    rawData.snapshots.timeline, 
-    rawData.fallbackTimeline
-  ], "\n\n")
+  const characterStates = mergeNonDuplicateLines(rawData.snapshots?.characterStates, rawData.fallbackCharacterStates)
+
+  const timeline = mergeNonDuplicateLines(rawData.snapshots?.timeline, rawData.fallbackTimeline)
   
   const snapshotForeshadowingSignals = Array.isArray(rawData.snapshots?.foreshadowingSignals)
     ? rawData.snapshots.foreshadowingSignals
@@ -294,6 +284,7 @@ async function buildContextPackFromRawData(
     foreshadowingStates,
     timeline,
     terminologyGuard: rawData.terminologyGuard,
+    keyTerms: typeof rawData.keyTerms === "string" ? rawData.keyTerms : "",
     relatedSettings: rawData.relatedSettings,
     canonRules: rawData.canonRules,
     characterBios: rawData.characterBios ?? "",
@@ -370,16 +361,26 @@ export function buildChapterGoal(outline: string, chapterOutline: string, chapte
   return parts.join("\n")
 }
 
+/**
+ * 指令区摘录（2026-11-09 阶段3 去重A）：mustDo/mustAvoid/nextChapterAdvice 不再全文复制
+ * 其它区块的内容，只保留「指令 + ≤100 字摘录」，全文由对应区块（禁止违背/时间线/当前人物状态等）承载。
+ */
+export function excerptForDirective(value: string, maxChars = 100): string {
+  const compact = value.replace(/\s+/g, " ").trim()
+  if (compact.length <= maxChars) return compact
+  return `${compact.slice(0, maxChars)}……`
+}
+
 export function buildMustDo(chapterGoal: string, previousChapterEnding: string, foreshadowingStates: string): string {
   const items: string[] = []
-  chapterGoal.split("\n").map((line) => line.trim()).filter(Boolean).forEach((line) => items.push(`- ${line}`))
+  chapterGoal.split("\n").map((line) => line.trim()).filter(Boolean).forEach((line) => items.push(`- ${excerptForDirective(line)}`))
   if (previousChapterEnding.trim()) {
-    items.push(i18n.t("novel.contextPack.mustDo.previousChapterEnding", { value: previousChapterEnding.trim() }))
+    items.push(i18n.t("novel.contextPack.mustDo.previousChapterEnding", { value: excerptForDirective(previousChapterEnding) }))
   }
   if (foreshadowingStates.trim()) {
     const firstForeshadowing = foreshadowingStates.split("\n").find(Boolean)
     if (firstForeshadowing) {
-      items.push(i18n.t("novel.contextPack.mustDo.foreshadowing", { value: firstForeshadowing.trim() }))
+      items.push(i18n.t("novel.contextPack.mustDo.foreshadowing", { value: excerptForDirective(firstForeshadowing) }))
     }
   }
   return items.join("\n")
@@ -387,10 +388,10 @@ export function buildMustDo(chapterGoal: string, previousChapterEnding: string, 
 
 export function buildMustAvoid(canonRules: string, timeline: string, characterStates: string, characterBios: string = ""): string {
   const items: string[] = []
-  if (canonRules.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.canonRules", { value: canonRules.trim() }))
-  if (timeline.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.timeline", { value: timeline.trim() }))
-  if (characterStates.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.characterStates", { value: characterStates.trim() }))
-  if (characterBios.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.characterBios", { value: characterBios.trim() }))
+  if (canonRules.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.canonRules", { value: excerptForDirective(canonRules) }))
+  if (timeline.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.timeline", { value: excerptForDirective(timeline) }))
+  if (characterStates.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.characterStates", { value: excerptForDirective(characterStates) }))
+  if (characterBios.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.characterBios", { value: excerptForDirective(characterBios) }))
   return items.join("\n")
 }
 
@@ -404,31 +405,73 @@ export function buildNextChapterAdvice(input: {
 }): string {
   const advice: string[] = []
   if (input.previousChapterEnding.trim()) {
-    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.previousChapterEnding", { value: input.previousChapterEnding.trim() }))
+    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.previousChapterEnding", { value: excerptForDirective(input.previousChapterEnding) }))
   }
   if (input.chapterGoal.trim()) {
-    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.chapterGoal", { value: input.chapterGoal.trim() }))
+    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.chapterGoal", { value: excerptForDirective(input.chapterGoal) }))
   }
   if (input.foreshadowingStates.trim()) {
     const firstForeshadowing = input.foreshadowingStates.split("\n").find(Boolean)
     if (firstForeshadowing) {
-      advice.push(i18n.t("novel.contextPack.nextChapterAdvice.foreshadowing", { value: firstForeshadowing.trim() }))
+      advice.push(i18n.t("novel.contextPack.nextChapterAdvice.foreshadowing", { value: excerptForDirective(firstForeshadowing) }))
     }
   }
   if (input.timeline.trim()) {
-    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.timeline", { value: input.timeline.trim() }))
+    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.timeline", { value: excerptForDirective(input.timeline) }))
   }
   if (input.searchResults.trim()) {
-    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.searchResults", { value: input.searchResults.trim() }))
+    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.searchResults", { value: excerptForDirective(input.searchResults) }))
   }
   if (input.recentSummaries.length > 0) {
-    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.recentSummaries", { value: input.recentSummaries.slice(-2).join("；") }))
+    advice.push(i18n.t("novel.contextPack.nextChapterAdvice.recentSummaries", { value: excerptForDirective(input.recentSummaries.slice(-2).join("；")) }))
   }
   return advice.join("\n")
 }
 
 export function joinNonEmpty(parts: string[], separator: string): string {
   return parts.map((part) => part.trim()).filter(Boolean).join(separator)
+}
+
+/**
+ * 主通道 + 降级通道按行补缺（2026-11-09 阶段3 去重B）：
+ * 主通道（快照）内容非空时，降级通道只追加主通道没有的行（按整行 trim 精确比对），
+ * 消灭快照与 wiki/memory 派生文档同源内容的双份注入；主通道为空时维持原降级行为。
+ */
+export function mergeNonDuplicateLines(primary: string | undefined, fallback: string | undefined, blockSeparator = "\n\n"): string {
+  const primaryText = (primary ?? "").trim()
+  const fallbackText = (fallback ?? "").trim()
+  if (!primaryText) return fallbackText
+  if (!fallbackText) return primaryText
+  const seen = new Set(
+    primaryText.split("\n").map((line) => line.trim()).filter(Boolean),
+  )
+  const extraLines = fallbackText
+    .split("\n")
+    .filter((line) => {
+      const trimmed = line.trim()
+      return trimmed && !seen.has(trimmed)
+    })
+  if (extraLines.length === 0) return primaryText
+  return joinNonEmpty([primaryText, extraLines.join("\n")], blockSeparator)
+}
+
+/**
+ * 终稿行级去重（2026-11-09 阶段3 去重C）：跨区块完全相同的行只保留首次出现。
+ * 空行与纯分隔线（---/===/短符号线）原样保留，维持段落结构；不做模糊去重，防止误删语义相近但不同的约束行。
+ */
+export function dedupeLinesKeepFirst(text: string, seen: Set<string>): string {
+  const kept: string[] = []
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed || /^[—\-=_*#]{1,8}$/.test(trimmed)) {
+      kept.push(line)
+      continue
+    }
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    kept.push(line)
+  }
+  return kept.join("\n")
 }
 
 function emptyPack(task: string): ContextPack {
@@ -445,6 +488,7 @@ function emptyPack(task: string): ContextPack {
     foreshadowingStates: "",
     timeline: "",
     terminologyGuard: "",
+    keyTerms: "",
     relatedSettings: "",
     canonRules: "",
     characterBios: "",
@@ -458,28 +502,45 @@ function emptyPack(task: string): ContextPack {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 大纲分组配置与幕/卷层级注入（2026-11-09 阶段3）
+// ---------------------------------------------------------------------------
+
 interface OutlineCategoryConfig {
   category: string
   outlineType?: string
   keywords: RegExp
   label: string
   budgetChars: number
+  /** 全局型资料：整组注入前按「本章实体 + 任务词」相关性排序，超预算砍尾部（D4） */
+  relevanceSorted?: boolean
 }
 
 const OUTLINE_CATEGORY_CONFIGS: OutlineCategoryConfig[] = [
   { category: "story", outlineType: "story-outline", keywords: /总大纲|故事大纲|剧情总纲|story outline|overall outline/i, label: "总大纲", budgetChars: 6000 },
   { category: "chapter", outlineType: "chapter-outline", keywords: /章节细纲|章纲|分章大纲|chapter outline/i, label: "章节细纲", budgetChars: 4000 },
+  // 幕/卷走「按当前章号定位」的专用通道（不整组拼入，见 ②③）；关键名词表走直读数据源（keyTermsDataSource）。
+  { category: "act", outlineType: "act-outline", keywords: /幕级大纲|幕纲|act outline|第\s*[一二三四五六七八九十百千\d]+\s*幕/i, label: "幕级大纲", budgetChars: 6000 },
+  { category: "volume", outlineType: "volume-outline", keywords: /分卷大纲|分卷|卷纲|volume outline|卷定位|第\s*[一二三四五六七八九十百千\d]+\s*卷/i, label: "分卷大纲", budgetChars: 4000 },
   { category: "characters", keywords: /人物小传|人物设定|角色设定|character brief|character profile/i, label: "人物小传", budgetChars: 5000 },
-  { category: "locations", keywords: /地点设定|场景设定|地图设定|location|place setting/i, label: "地点设定", budgetChars: 4000 },
-  { category: "organizations", keywords: /组织势力|势力设定|阵营|组织设定|faction|organization/i, label: "势力设定", budgetChars: 3000 },
-  { category: "power-system", keywords: /金手指|能力体系|力量体系|规则体系|power system|ability system/i, label: "能力体系", budgetChars: 4000 },
+  { category: "locations", keywords: /地点设定|场景设定|地图设定|location|place setting/i, label: "地点设定", budgetChars: 4000, relevanceSorted: true },
+  { category: "organizations", keywords: /组织势力|势力设定|阵营|组织设定|faction|organization/i, label: "势力设定", budgetChars: 3000, relevanceSorted: true },
+  { category: "power-system", keywords: /金手指|能力体系|力量体系|规则体系|power system|ability system/i, label: "能力体系", budgetChars: 4000, relevanceSorted: true },
   { category: "foreshadowing", keywords: /伏笔计划|伏笔|回收计划|foreshadow/i, label: "伏笔计划", budgetChars: 3000 },
+  { category: "writing-method", keywords: /创作方法|写作方法|writing method/i, label: "创作方法", budgetChars: 3000 },
+  { category: "key-terms", keywords: /关键名词|名词表|术语表|key terms/i, label: "关键名词表", budgetChars: 2500 },
+  { category: "ecology", keywords: /生态设定|生态体系|生态圈|ecology/i, label: "生态设定", budgetChars: 3000, relevanceSorted: true },
+  { category: "world-history", keywords: /世界历史|历史年表|编年史|world history/i, label: "世界历史", budgetChars: 3000, relevanceSorted: true },
 ]
 
 function classifyOutlineFile(fileName: string, content: string, folderName: string): OutlineCategoryConfig | null {
   const fm = parseFrontmatter(content).frontmatter as Record<string, unknown> | null
   const category = typeof fm?.outline_category === "string" ? fm.outline_category.trim() : ""
   const outlineType = typeof fm?.outline_type === "string" ? fm.outline_type.trim() : ""
+  // 幕/卷按 outline_type 先行分流（优先于 outline_category）：兼容旧数据——旧导入的
+  // volume_outline 条目 outline_category 曾写为 "story"（会混入总大纲组），幕条目则不在旧白名单里。
+  if (outlineType === "act-outline") return OUTLINE_CATEGORY_CONFIGS.find((config) => config.category === "act") ?? null
+  if (outlineType === "volume-outline") return OUTLINE_CATEGORY_CONFIGS.find((config) => config.category === "volume") ?? null
   if (category) {
     const match = OUTLINE_CATEGORY_CONFIGS.find((config) => config.category === category)
     if (match) return match
@@ -487,7 +548,6 @@ function classifyOutlineFile(fileName: string, content: string, folderName: stri
   if (outlineType) {
     const match = OUTLINE_CATEGORY_CONFIGS.find((config) => config.outlineType === outlineType)
     if (match) return match
-    if (outlineType === "volume-outline") return null
   }
   const byFolder = OUTLINE_CATEGORY_CONFIGS.find((config) => folderName.includes(config.label))
     ?? (folderName.includes("分卷大纲") || folderName.includes("卷纲") ? OUTLINE_CATEGORY_CONFIGS.find((config) => config.category === "volume") : undefined)
@@ -496,16 +556,287 @@ function classifyOutlineFile(fileName: string, content: string, folderName: stri
   return OUTLINE_CATEGORY_CONFIGS.find((config) => config.keywords.test(combined)) ?? null
 }
 
+// ---------------------------------------------------------------------------
+// 幕/卷章号区间解析与定位（2026-11-09 阶段3：层级自适应注入）
+// ---------------------------------------------------------------------------
+
+export interface ChapterRange {
+  start: number
+  end: number
+}
+
+const ARABIC_CHAPTER_RANGE_RE = /第\s*(\d{1,4})\s*(?:章)?\s*[—–\-~～至到]\s*(?:第\s*)?(\d{1,4})\s*章/
+const CHINESE_CHAPTER_RANGE_RE = /第\s*([一二三四五六七八九十百千零]+)\s*(?:章)?\s*[—–\-~～至到]\s*(?:第\s*)?([一二三四五六七八九十百千零]+)\s*章/
+
+/** 中文数字 → 阿拉伯数字（支持 一~九百九十九；解析失败返回 null）。 */
+export function chineseNumeralToInt(text: string): number | null {
+  const digitMap: Record<string, number> = { 零: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
+  let total = 0
+  let current = 0
+  let sawDigit = false
+  for (const char of text) {
+    if (char in digitMap) {
+      current = current * 10 + digitMap[char]!
+      sawDigit = true
+      continue
+    }
+    if (char === "十") {
+      total += (current || 1) * 10
+      current = 0
+      sawDigit = true
+      continue
+    }
+    if (char === "百") {
+      total += (current || 1) * 100
+      current = 0
+      sawDigit = true
+      continue
+    }
+    return null
+  }
+  if (!sawDigit) return null
+  return total + current
+}
+
+/**
+ * 解析幕/卷条目的章号区间（如「约第65—75章」「第10-19章」「第六十五章至第七十五章」）：
+ * 两级解析——先标题（剥离 frontmatter 后的首个非空行），再正文前 500 字；
+ * 都没有则返回 null（「无区间幕/卷」），调用方不参与精准匹配、不报错。
+ */
+export function parseChapterRange(text: string): ChapterRange | null {
+  if (!text || !text.trim()) return null
+  const withoutFrontmatter = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+  const lines = withoutFrontmatter.split(/\r?\n/)
+  const titleLine = lines.map((line) => line.trim()).find(Boolean) ?? ""
+  const titleIndex = withoutFrontmatter.indexOf(titleLine)
+  const bodyWindow = (titleIndex >= 0 ? withoutFrontmatter.slice(titleIndex + titleLine.length) : withoutFrontmatter)
+    .replace(/^[#>*\s]+/, "")
+    .slice(0, 500)
+  for (const zone of [titleLine, bodyWindow]) {
+    const arabic = ARABIC_CHAPTER_RANGE_RE.exec(zone)
+    if (arabic) {
+      const start = Number.parseInt(arabic[1]!, 10)
+      const end = Number.parseInt(arabic[2]!, 10)
+      if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end >= start) return { start, end }
+    }
+    const chinese = CHINESE_CHAPTER_RANGE_RE.exec(zone)
+    if (chinese) {
+      const start = chineseNumeralToInt(chinese[1]!)
+      const end = chineseNumeralToInt(chinese[2]!)
+      if (start != null && end != null && start > 0 && end >= start) return { start, end }
+    }
+  }
+  return null
+}
+
+/** 从幕/卷标题文本提取卷号数字（如「第一卷」→ 1、「第2卷」→ 2）；无卷号返回 null。 */
+export function extractVolumeNumberFromText(text: string): number | null {
+  const match = /第\s*([一二三四五六七八九十百千零\d]+)\s*卷/.exec(text)
+  if (!match) return null
+  const raw = match[1]!
+  if (/^\d+$/.test(raw)) {
+    const value = Number.parseInt(raw, 10)
+    return Number.isFinite(value) && value > 0 ? value : null
+  }
+  return chineseNumeralToInt(raw)
+}
+
+/** 幕内位置提示（D7）：如「本章约为该幕第 6/11 章（幕内后段）」。 */
+export function describeActPosition(chapterNumber: number, range: ChapterRange): string {
+  const total = range.end - range.start + 1
+  if (total <= 0) return ""
+  const index = chapterNumber - range.start + 1
+  const ratio = index / total
+  const stage = ratio <= 1 / 3 ? "幕内前段" : ratio <= 2 / 3 ? "幕内中段" : "幕内后段"
+  return `本章约为该幕第 ${index}/${total} 章（${stage}）`
+}
+
+export interface ActOutlineHit {
+  name: string
+  content: string
+  range: ChapterRange | null
+}
+
+/**
+ * 幕定位（2026-11-09 阶段3 D1）：第 N 章落在哪幕就注入哪幕。
+ * 多卷文档的幕区间常按卷重新计数（《敛骨人》：每卷第一幕都从「约第1章」起），单靠章号会同时
+ * 命中多卷的幕。消歧顺序：
+ *  1) 已知当前卷号 → 只在当前卷的幕中匹配：先用「章号 − 前面各卷规划章数」的卷内号
+ *     （兼容全书连续编号的写作推进），再退回章号本身（写作按卷内重新编号的场景）；
+ *  2) 未知卷号 → 取所有区间包含章号的幕中卷号最小者；
+ *  3) 仍无法消歧 → 返回 null（不注入、不报错，降级链走卷/总纲）。
+ */
+export function findActForChapter(
+  files: Array<{ name: string; content: string }>,
+  chapterNumber: number,
+  volumeNumber?: number,
+): ActOutlineHit | null {
+  const withRange: Array<{ name: string; content: string; range: ChapterRange; volumeNumber: number | null }> = []
+  for (const file of files) {
+    const range = parseChapterRange(`${file.name}\n${file.content}`)
+    if (!range) continue
+    const heading = file.content.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? ""
+    withRange.push({
+      name: file.name.replace(/\.md$/i, ""),
+      content: file.content,
+      range,
+      volumeNumber: extractVolumeNumberFromText(`${file.name}\n${heading}`),
+    })
+  }
+  if (withRange.length === 0) return null
+
+  const toHit = (entry: { name: string; content: string; range: ChapterRange }): ActOutlineHit =>
+    ({ name: entry.name, content: entry.content, range: entry.range })
+  const inRange = (entry: { range: ChapterRange }, n: number) => entry.range.start <= n && n <= entry.range.end
+
+  // 1) 已知当前卷：卷内匹配（双候选章号）
+  if (volumeNumber != null) {
+    const volumeActs = withRange.filter((entry) => entry.volumeNumber === volumeNumber)
+    if (volumeActs.length > 0) {
+      // 卷内起始偏移 = 卷号小于当前卷的各卷「最大规划章数」之和（按各卷幕区间的最大 end 估计）
+      let offset = 0
+      for (let v = 1; v < volumeNumber; v++) {
+        const volumeMaxEnd = withRange
+          .filter((entry) => entry.volumeNumber === v)
+          .reduce((max, entry) => Math.max(max, entry.range.end), 0)
+        offset += volumeMaxEnd
+      }
+      for (const candidate of [chapterNumber - offset, chapterNumber]) {
+        if (candidate < 1) continue
+        const hits = volumeActs.filter((entry) => inRange(entry, candidate))
+        if (hits.length === 1) return toHit(hits[0]!)
+        if (hits.length > 1) {
+          const narrowest = [...hits].sort((a, b) => (a.range.end - a.range.start) - (b.range.end - b.range.start))[0]!
+          return toHit(narrowest)
+        }
+      }
+    }
+  }
+
+  // 2) 通用：区间包含章号的所有幕，唯一命中直接用；多命中且都有卷号 → 取最小卷
+  const hits = withRange.filter((entry) => inRange(entry, chapterNumber))
+  if (hits.length === 1) return toHit(hits[0]!)
+  if (hits.length > 1) {
+    const resolved = hits.filter((entry) => entry.volumeNumber != null)
+    if (resolved.length === hits.length) {
+      resolved.sort((a, b) => (a.volumeNumber! - b.volumeNumber!) || (a.range.start - b.range.start))
+      return toHit(resolved[0]!)
+    }
+  }
+  return null
+}
+
+/**
+ * 卷定位（2026-11-09 阶段3 D3）：仅当幕未命中（或无幕）时作为中颗粒度顶替。
+ * - 已知当前卷号 → 取标题含该卷号的卷条目；
+ * - 未知卷号 → 卷条目带章号区间且唯一命中时注入（多命中取最小卷）；
+ * - 都不行 → null（降级链走总大纲）。
+ */
+export function findVolumeOutlineForChapter(
+  files: Array<{ name: string; content: string }>,
+  chapterNumber: number,
+  volumeNumber?: number,
+): ActOutlineHit | null {
+  const entries = files.map((file) => {
+    const heading = file.content.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? ""
+    return {
+      name: file.name.replace(/\.md$/i, ""),
+      content: file.content,
+      volumeNumber: extractVolumeNumberFromText(`${file.name}\n${heading}`),
+      range: parseChapterRange(`${file.name}\n${file.content}`),
+    }
+  })
+  if (entries.length === 0) return null
+  if (volumeNumber != null) {
+    const hit = entries.find((entry) => entry.volumeNumber === volumeNumber)
+    if (hit) return { name: hit.name, content: hit.content, range: hit.range }
+  }
+  const rangedHits = entries.filter(
+    (entry): entry is { name: string; content: string; volumeNumber: number | null; range: ChapterRange } =>
+      entry.range != null && entry.range.start <= chapterNumber && chapterNumber <= entry.range.end,
+  )
+  if (rangedHits.length === 1) return { name: rangedHits[0]!.name, content: rangedHits[0]!.content, range: rangedHits[0]!.range }
+  if (rangedHits.length > 1 && entries.every((entry) => entry.volumeNumber != null)) {
+    const sorted = [...rangedHits].sort((a, b) => (a.volumeNumber ?? 0) - (b.volumeNumber ?? 0))
+    return { name: sorted[0]!.name, content: sorted[0]!.content, range: sorted[0]!.range }
+  }
+  return null
+}
+
+function normalizeOutlineEntityText(value: string): string {
+  return value.replace(/[\s，。、『』《》：:；;,.!?！？\-·"'“”（）()]+/g, "").toLowerCase()
+}
+
+/**
+ * 全局型资料相关性打分（2026-11-09 阶段3 D4，推广 P2-9 entityScope 思路）：
+ * 本章实体命中权重高于任务词命中，用于整组注入前的排序，超预算时砍掉尾部低相关条目。
+ */
+export function scoreOutlineFileRelevance(content: string, scope?: EntityScope, task?: string): number {
+  const haystack = normalizeOutlineEntityText(content)
+  if (!haystack) return 0
+  let score = 0
+  if (scope && !scope.isEmpty()) {
+    const bump = (name: string, weight: number) => {
+      const normalized = normalizeOutlineEntityText(name)
+      if (normalized && haystack.includes(normalized)) score += weight
+    }
+    scope.characters.forEach((name) => bump(name, 3))
+    scope.locations.forEach((name) => bump(name, 4))
+    scope.organizations.forEach((name) => bump(name, 4))
+    scope.items.forEach((name) => bump(name, 4))
+    scope.powers.forEach((name) => bump(name, 5))
+  }
+  if (task) {
+    for (const token of tokenizeQuery(task)) {
+      if (token.length >= 2 && haystack.includes(token.toLowerCase())) score += 1
+    }
+  }
+  return score
+}
+
+function joinOutlineGroup(
+  group: { label: string; files: Array<{ name: string; content: string }> },
+  config: OutlineCategoryConfig,
+  options: OutlineReadOptions,
+): string {
+  let files = group.files
+  if (config.relevanceSorted) {
+    files = [...group.files].sort((a, b) =>
+      scoreOutlineFileRelevance(b.content, options.entityScope, options.task) -
+      scoreOutlineFileRelevance(a.content, options.entityScope, options.task))
+  }
+  return files.map((file) => file.content).join("\n\n---\n\n").slice(0, config.budgetChars)
+}
+
+export interface OutlineReadOptions {
+  /** 当前章号（幕/卷定位与相关性排序用） */
+  chapterNumber?: number
+  /** 当前卷号（来自章节元数据/卷配置；用于跨卷同号区间的幕消歧） */
+  volumeNumber?: number
+  /** 章细纲是否已命中：命中时按降级链不再注入幕/卷（①已是最细剧情层级） */
+  chapterOutlineHit?: boolean
+  /** 本章实体范围（P2-9）：全局型资料相关性排序用 */
+  entityScope?: EntityScope
+  /** 当前任务文本：相关性排序用 */
+  task?: string
+}
+
 export interface OutlineReadingResult {
   text: string
   diagnostics: Array<{ label: string; fileCount: number; charCount: number }>
 }
 
-export async function readOutlineContent(pp: string): Promise<string> {
-  return (await readOutlineContentCategorized(pp)).text
+export async function readOutlineContent(pp: string, options?: OutlineReadOptions): Promise<string> {
+  return (await readOutlineContentCategorized(pp, options)).text
 }
 
-export async function readOutlineContentCategorized(pp: string): Promise<OutlineReadingResult> {
+/**
+ * 大纲内容分级读取（2026-11-09 阶段3 层级自适应注入）：
+ * ① 章细纲（专用数据源）→ ② 幕级大纲（按章号定位，全文 + 幕内位置提示）→
+ * ③ 分卷大纲（仅幕未命中时按当前卷注入）→ ④ 总大纲等整组拼入兜底；
+ * 全部落空时由资料质量门警告（不静默）。缺层自动降级，不要求项目具备完整三层。
+ */
+export async function readOutlineContentCategorized(pp: string, options: OutlineReadOptions = {}): Promise<OutlineReadingResult> {
   const diagnostics: OutlineReadingResult["diagnostics"] = []
   const groups = new Map<string, { label: string; files: Array<{ name: string; content: string }> }>()
   try {
@@ -525,15 +856,57 @@ export async function readOutlineContentCategorized(pp: string): Promise<Outline
   if (groups.size === 0) return readOutlineContentFallback(pp)
 
   const sections: string[] = []
+  // 专用通道：章细纲/人物小传（原有）+ 幕级/卷级（②③ 层级注入）+ 关键名词表（直读数据源）
+  const targetedCategories = new Set(["chapter", "characters", "act", "volume", "key-terms"])
   for (const config of OUTLINE_CATEGORY_CONFIGS) {
-    // 当前章细纲与人物小传分别由专用数据源精准加载。
-    if (config.category === "chapter" || config.category === "volume" || config.category === "characters") continue
+    if (targetedCategories.has(config.category)) continue
     const group = groups.get(config.category)
     if (!group) continue
-    const joined = group.files.map((file) => file.content).join("\n\n---\n\n").slice(0, config.budgetChars)
+    const joined = joinOutlineGroup(group, config, options)
     sections.push(`## ${group.label}\n\n${joined}`)
     diagnostics.push({ label: group.label, fileCount: group.files.length, charCount: joined.replace(/\s+/g, "").length })
   }
+
+  // ② 幕级大纲：章细纲落空时，按当前章号推断所在幕，整幕注入 + 幕内位置提示（D1/D7/D8）
+  let actHitName: string | null = null
+  const actGroup = groups.get("act")
+  if (actGroup) {
+    const actHit = options.chapterNumber && !options.chapterOutlineHit
+      ? findActForChapter(actGroup.files, options.chapterNumber, options.volumeNumber)
+      : null
+    if (actHit) {
+      actHitName = actHit.name
+      const position = actHit.range && options.chapterNumber ? describeActPosition(options.chapterNumber, actHit.range) : ""
+      const body = position ? `${position}\n\n${actHit.content}` : actHit.content
+      sections.push(`## 本章剧情上下文（幕级大纲：${actHit.name}）\n\n${body}`)
+      diagnostics.push({ label: `幕级大纲（命中：${actHit.name}）`, fileCount: 1, charCount: body.replace(/\s+/g, "").length })
+    } else if (options.chapterNumber) {
+      diagnostics.push({
+        label: options.chapterOutlineHit
+          ? "幕级大纲（未注入：章细纲已命中）"
+          : "幕级大纲（未命中：章号超出幕区间或跨卷重合，已降级）",
+        fileCount: actGroup.files.length,
+        charCount: 0,
+      })
+    }
+  }
+
+  // ③ 分卷大纲：幕未命中（或无幕）时按当前卷注入卷定位（D3）；幕已命中时不注入分卷
+  if (!actHitName) {
+    const volumeGroup = groups.get("volume")
+    if (volumeGroup) {
+      const volumeHit = options.chapterNumber && !options.chapterOutlineHit
+        ? findVolumeOutlineForChapter(volumeGroup.files, options.chapterNumber, options.volumeNumber)
+        : null
+      if (volumeHit) {
+        sections.push(`## 本章剧情上下文（分卷大纲：${volumeHit.name}）\n\n${volumeHit.content}`)
+        diagnostics.push({ label: `分卷大纲（命中：${volumeHit.name}）`, fileCount: 1, charCount: volumeHit.content.replace(/\s+/g, "").length })
+      } else if (options.chapterNumber) {
+        diagnostics.push({ label: "分卷大纲（未命中当前卷）", fileCount: volumeGroup.files.length, charCount: 0 })
+      }
+    }
+  }
+
   return { text: sections.join("\n\n"), diagnostics }
 }
 
@@ -1172,6 +1545,7 @@ const FIELD_CONFIGS: FieldConfig[] = [
   { titleKey: "novel.contextPack.foreshadowingStates", fieldKey: "foreshadowingStates" },
   { titleKey: "novel.contextPack.timeline", fieldKey: "timeline" },
   { titleKey: "novel.contextPack.terminologyGuard", fieldKey: "terminologyGuard" },
+  { titleKey: "novel.contextPack.keyTerms", fieldKey: "keyTerms" },
   { titleKey: "novel.contextPack.relatedSettings", fieldKey: "relatedSettings" },
   { titleKey: "novel.contextPack.canonRules", fieldKey: "canonRules" },
   { titleKey: "novel.contextPack.characterBios", fieldKey: "characterBios" },
@@ -1209,6 +1583,19 @@ export function contextPackToPromptWithReport(pack: ContextPack, tokenBudget?: n
     return priorityA - priorityB
   })
 
+  // 终稿行级去重（2026-11-09 阶段3 去重C）：按优先级序跨区块去重——完全相同的行只保留
+  // 首次出现，兜住指令区瘦身与降级补缺漏掉的字面重复。空行与纯分隔线原样保留。
+  const seenLines = new Set<string>()
+  for (const section of fieldSections) {
+    if (Array.isArray(section.content)) {
+      section.content = section.content
+        .map((item) => dedupeLinesKeepFirst(item, seenLines))
+        .filter((item) => item.trim().length > 0)
+    } else {
+      section.content = dedupeLinesKeepFirst(section.content, seenLines)
+    }
+  }
+
   for (const { title, content } of fieldSections) {
     sections.push(title)
     if (Array.isArray(content)) {
@@ -1228,7 +1615,7 @@ export function contextPackToPromptWithReport(pack: ContextPack, tokenBudget?: n
       const prompt = taskBlock.slice(0, targetChars)
       return {
         prompt,
-        items: createContextPromptReportItems(fieldSections, prompt),
+        items: createContextPromptReportItems(fieldSections, []),
         missing: getMissingContextFieldTitles(pack),
         taskGoalMissing: !pack.chapterGoal.trim() && !pack.outline.trim(),
       }
@@ -1275,7 +1662,7 @@ export function contextPackToPromptWithReport(pack: ContextPack, tokenBudget?: n
     }
     return {
       prompt,
-      items: createContextPromptReportItems(fieldSections, prompt),
+      items: createContextPromptReportItems(fieldSections, selected),
       missing: getMissingContextFieldTitles(pack),
       taskGoalMissing: !pack.chapterGoal.trim() && !pack.outline.trim(),
     }
@@ -1283,7 +1670,7 @@ export function contextPackToPromptWithReport(pack: ContextPack, tokenBudget?: n
 
   return {
     prompt: fullPrompt,
-    items: createContextPromptReportItems(fieldSections, fullPrompt),
+    items: createContextPromptReportItems(fieldSections, fieldSections),
     missing: getMissingContextFieldTitles(pack),
     taskGoalMissing: !pack.chapterGoal.trim() && !pack.outline.trim(),
   }
@@ -1291,17 +1678,19 @@ export function contextPackToPromptWithReport(pack: ContextPack, tokenBudget?: n
 
 function createContextPromptReportItems(
   allSections: Array<{ title: string; content: string | string[] }>,
-  prompt: string,
+  includedSections: Array<{ title: string; content: string | string[] }>,
 ): ContextPromptReportItem[] {
+  // 直接读取结构化装配结果，不在 prompt 中搜索“##”。
+  // 项目灵魂/大纲等正文本身也含 Markdown 标题，旧扫描法会把正文小标题误判为区块结束。
+  const injectedCharsByTitle = new Map<string, number>()
+  for (const section of includedSections) {
+    const contentText = Array.isArray(section.content) ? section.content.join("\n") : section.content
+    injectedCharsByTitle.set(section.title, contentText.length)
+  }
   return allSections.map(({ title, content }) => {
     const contentText = Array.isArray(content) ? content.join("\n") : content
-    const titleIndex = prompt.indexOf(title)
-      const nextSectionIndex = titleIndex >= 0 ? prompt.indexOf("\n\n## ", titleIndex + title.length) : -1
-      const contentIndex = titleIndex >= 0 ? titleIndex + title.length + 1 : -1
-    const sectionEnd = nextSectionIndex >= 0 ? nextSectionIndex : prompt.length
-    const sectionBody = contentIndex >= 0 ? prompt.slice(contentIndex, sectionEnd) : ""
-    const injectedChars = contentIndex >= 0 ? Math.min(contentText.length, sectionBody.length) : 0
-    const isIncluded = contentText.length === 0 ? titleIndex >= 0 : injectedChars > 0
+    const injectedChars = injectedCharsByTitle.get(title) ?? 0
+    const isIncluded = injectedCharsByTitle.has(title)
     return {
       title: title.replace(/^##\s*/, ""),
       status: !isIncluded ? "not-injected" : injectedChars < contentText.length ? "truncated" : "injected",
@@ -1331,6 +1720,7 @@ function fallbackContextPack(context: ContextLoadContext): ContextPack {
     foreshadowingStates: "",
     timeline: "",
     terminologyGuard: "",
+    keyTerms: "",
     relatedSettings: "",
     canonRules: "",
     characterBios: "",

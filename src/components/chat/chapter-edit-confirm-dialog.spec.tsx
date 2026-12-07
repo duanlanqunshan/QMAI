@@ -87,7 +87,7 @@ describe("ChapterEditConfirmDialog", () => {
     vi.restoreAllMocks()
   })
 
-  it("渲染双栏并展示修改后与原始内容", async () => {
+  it("默认渲染对比高亮视图：行内修改字符级交错、可切换双栏对照", async () => {
     await act(async () => {
       root.render(
         <ChapterEditConfirmDialog
@@ -99,12 +99,73 @@ describe("ChapterEditConfirmDialog", () => {
       )
     })
 
+    // 默认：对比高亮视图（新增行高亮、行内修改删除线+高亮交错；
+    // 注意删除片段会穿插在文本流中，合并 textContent 不再是连续的「第3章修改稿」）
+    const diffView = query<HTMLElement>('[data-testid="diff-view"]')
+    expect(diffView).not.toBeNull()
+    expect(diffView!.textContent).toContain("第二行")
+    expect(diffView!.textContent).toContain("新增行")
+    const addedRows = queryAll<HTMLElement>('[data-kind="added"]')
+    expect(addedRows.some((row) => row.textContent?.includes("新增行"))).toBe(true)
+    const changedRows = queryAll<HTMLElement>('[data-kind="changed"]')
+    expect(changedRows.length).toBeGreaterThan(0)
+    const delSegments = queryAll<HTMLElement>('[data-seg-kind="del"]')
+    expect(delSegments.some((seg) => seg.textContent?.includes("原文"))).toBe(true)
+    const addSegments = queryAll<HTMLElement>('[data-seg-kind="add"]')
+    expect(addSegments.some((seg) => seg.textContent?.includes("修改稿"))).toBe(true)
+
+    // 切换到双栏对照
+    await act(async () => {
+      query<HTMLElement>('[data-testid="view-toggle-split"]')!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      )
+    })
+
     const modifiedPre = query<HTMLPreElement>('[data-testid="modified-pre"]')
     const originalPre = query<HTMLPreElement>('[data-testid="original-pre"]')
     expect(modifiedPre).not.toBeNull()
     expect(originalPre).not.toBeNull()
     expect(modifiedPre!.textContent).toContain("第3章修改稿")
     expect(originalPre!.textContent).toContain("第3章原文")
+  })
+
+  it("对比高亮视图渲染被删除的行（删除线），确认写回仍使用修改稿", async () => {
+    const items: ChapterEditConfirmItem[] = [
+      {
+        chapterNumber: 4,
+        originalContent: "A\n被删的行\nB\nC",
+        modifiedContent: "A\nB\nC\n新行",
+        addedLines: 1,
+        removedLines: 1,
+      },
+    ]
+    let confirmed = false
+    await act(async () => {
+      root.render(
+        <ChapterEditConfirmDialog
+          open={true}
+          items={items}
+          onConfirm={() => {
+            confirmed = true
+          }}
+          onCancel={() => {}}
+        />,
+      )
+    })
+
+    const removedRows = queryAll<HTMLElement>('[data-kind="removed"]')
+    expect(removedRows.some((row) => row.textContent?.includes("被删的行"))).toBe(true)
+    const addedRows = queryAll<HTMLElement>('[data-kind="added"]')
+    expect(addedRows.some((row) => row.textContent?.includes("新行"))).toBe(true)
+
+    // 确认写回：修改稿不含被删除行（删除线仅为可视化）
+    await act(async () => {
+      query<HTMLButtonElement>('[data-testid="confirm-btn"]')!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      )
+    })
+    expect(confirmed).toBe(true)
+    // 写回内容由调用方取 items 的 modifiedContent（"A\nB\nC\n新行"），天然不含「被删的行」
   })
 
   it("默认尺寸为 900x560", async () => {
@@ -253,15 +314,15 @@ describe("ChapterEditConfirmDialog", () => {
     expect(tabs[0].textContent).toContain("1")
     expect(tabs[1].textContent).toContain("2")
 
-    const modifiedPre = query<HTMLPreElement>('[data-testid="modified-pre"]')!
-    expect(modifiedPre.textContent).toContain("第1章修改")
+    const diffView = query<HTMLElement>('[data-testid="diff-view"]')!
+    expect(diffView.textContent).toContain("第1章")
 
     await act(async () => {
       tabs[1].dispatchEvent(new MouseEvent("click", { bubbles: true }))
     })
 
-    const modifiedPreAfter = query<HTMLPreElement>('[data-testid="modified-pre"]')!
-    expect(modifiedPreAfter.textContent).toContain("第2章修改")
+    const diffViewAfter = query<HTMLElement>('[data-testid="diff-view"]')!
+    expect(diffViewAfter.textContent).toContain("第2章")
   })
 
   it("点击确认/取消按钮触发对应回调", async () => {

@@ -21,11 +21,14 @@ export interface BuildChapterDraftOptions {
  */
 export function buildChapterDraftContent(opts: BuildChapterDraftOptions): string {
   const { chapterNumber, cleanedContent, extractedTitle, created } = opts
-  const hasHeading = /^#{1,6}\s*第\s*\d+\s*章/.test(cleanedContent.trim())
-  const titleText =
+  // 任意 Markdown H1 都是已有标题，包括不带章号的自定义标题；不能再补一个裸章号形成双标题。
+  const existingHeading = cleanedContent.trim().match(/^#{1,6}\s+(.+?)(?:\r?\n|$)/)?.[1]?.trim() ?? null
+  const hasHeading = Boolean(existingHeading)
+  const titleText = existingHeading ?? (
     extractedTitle && extractedTitle.trim()
       ? `第${chapterNumber}章 ${extractedTitle.trim()}`
       : `第${chapterNumber}章`
+  )
   const date = created ?? new Date().toISOString().slice(0, 10)
   const frontmatter = [
     "---",

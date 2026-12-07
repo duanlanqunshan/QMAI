@@ -28,9 +28,58 @@ vi.mock("@/lib/output-language", () => ({
 }))
 
 // 这些工具当前未导出，为了 TDD 我们依赖实现后导出；若导出名变动，测试会立即红灯。
-import { robustParseJson, extractSnapshotWithLLM } from "./chapter-ingest"
+import { robustParseJson, extractSnapshotWithLLM, renderAiForeshadowingRegistry, type AiForeshadowingRegistryItem } from "./chapter-ingest"
 
 const llmConfig = { model: "test-model", provider: "custom" } as unknown as LlmConfig
+
+describe("AI登记-伏笔 渲染（2026-11-10 P2）", () => {
+  const base: AiForeshadowingRegistryItem = {
+    name: "",
+    description: "",
+    status: "planted",
+    plantedChapter: 1,
+  }
+
+  it("未回收/已回收分区渲染，埋设与回收章节标注", () => {
+    const md = renderAiForeshadowingRegistry(
+      [
+        { ...base, name: "骨牌来源", description: "牌是被人塞进陆衡手里的", status: "planted", plantedChapter: 3 },
+        { ...base, name: "旧钥匙", description: "与族谱缺页的关联", status: "resolved", plantedChapter: 2, advancedChapters: [5], resolvedChapter: 7 },
+      ],
+      "2026-11-10T00:00:00.000Z",
+    )
+
+    expect(md).toContain("# AI登记-伏笔")
+    expect(md).toContain("## 未回收")
+    expect(md).toContain("- [埋设 第3章] 骨牌来源——牌是被人塞进陆衡手里的")
+    expect(md).toContain("## 已回收")
+    expect(md).toContain("- [埋设 第2章 · 已回收 第7章] 旧钥匙——与族谱缺页的关联")
+  })
+
+  it("推进中的伏笔标注最近推进章；空列表渲染占位说明", () => {
+    const md = renderAiForeshadowingRegistry(
+      [{ ...base, name: "白烬板维护", status: "advanced", plantedChapter: 5, advancedChapters: [6, 9] }],
+      "2026-11-10T00:00:00.000Z",
+    )
+    expect(md).toContain("[埋设 第5章 · 最近推进 第9章] 白烬板维护")
+    expect(md).toContain("（暂无）")
+
+    const empty = renderAiForeshadowingRegistry([], "2026-11-10T00:00:00.000Z")
+    expect(empty).toContain("（暂无未回收伏笔）")
+  })
+
+  it("同名条目去重（保留首条，过滤重复登记）", () => {
+    const md = renderAiForeshadowingRegistry(
+      [
+        { ...base, name: "骨牌来源", description: "第一次登记", status: "planted", plantedChapter: 3 },
+        { ...base, name: "骨牌来源", description: "重复登记", status: "planted", plantedChapter: 5 },
+      ],
+      "2026-11-10T00:00:00.000Z",
+    )
+    expect(md).toContain("第一次登记")
+    expect(md).not.toContain("重复登记")
+  })
+})
 
 beforeEach(() => {
   streamChatMock.mockReset()
@@ -118,7 +167,31 @@ describe("extractSnapshotWithLLM 提取配置与容错", () => {
       | undefined
     expect(overrides).toBeDefined()
     expect(overrides?.reasoning).toEqual({ mode: "off" })
-    expect(overrides?.max_tokens).toBe(8192)
+    expect(overrides?.max_tokens).toBe(16384)
+  })
+
+  it("断连自动重试并透出状态提示：首次 Connection lost，重试后成功", async () => {
+    let calls = 0
+    streamChatMock.mockImplementation(async (_c, _m, callbacks) => {
+      calls += 1
+      if (calls === 1) {
+        callbacks.onError(new Error("Connection lost during streaming. Try again."))
+        return
+      }
+      callbacks.onToken(JSON.stringify({ chapterNumber: 3, summary: "本章摘要", characters: ["甲"] }))
+      callbacks.onDone()
+    })
+
+    const statuses: string[] = []
+    const snapshot = await extractSnapshotWithLLM(3, "正文内容", llmConfig, {
+      onStatus: (message) => statuses.push(message),
+    })
+
+    expect(snapshot?.summary).toBe("本章摘要")
+    // 首次断连 + 自动重试成功，共 2 次请求
+    expect(calls).toBe(2)
+    expect(statuses.some((s) => s.includes("连接中断"))).toBe(true)
+    expect(statuses.some((s) => s.includes("自动重试"))).toBe(true)
   })
 
   it("解析成功但缺少 summary 核心字段时抛错，而非产出残缺快照", async () => {

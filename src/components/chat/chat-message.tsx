@@ -22,7 +22,8 @@ import { findRawSourceForImage, imageUrlToAbsolute } from "@/lib/raw-source-reso
 import { detectLanguage } from "@/lib/detect-language"
 import { getHtmlLang, getTextDirection } from "@/lib/language-metadata"
 import { MermaidDiagram, unwrapMermaidPre } from "@/components/mermaid-diagram"
-import { canContinueUnfinishedDeepChapter } from "./chat-resume"
+import { canContinueUnfinishedDeepChapter, getContinueUnfinishedDeepChapterNotice, getUnfinishedDeepChapterProse, isFailedDeepChapterMessage } from "./chat-resume"
+import { parseAgentResponse } from "@/lib/novel/agent-parser"
 import { getCopyableAssistantContent, splitCreativeBasisNote } from "@/lib/chat-copy-content"
 
 interface ChatMessageProps {
@@ -32,6 +33,8 @@ interface ChatMessageProps {
   novelMode?: boolean
   projectPath?: string | null
   onSaveAsChapter?: (content: string) => void
+  onRetryReview?: () => void
+  isReviewing?: boolean
   onContinueNextChapter?: () => void
   onContinueUnfinished?: () => void
   onSaveAsDraft?: (content: string) => void
@@ -40,14 +43,28 @@ interface ChatMessageProps {
   isSaving?: boolean
 }
 
-export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode, projectPath, onSaveAsChapter, onContinueNextChapter, onContinueUnfinished, saveStatus, isSaving }: ChatMessageProps) {
+export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode, projectPath, onSaveAsChapter, onRetryReview, isReviewing, onContinueNextChapter, onContinueUnfinished, saveStatus, isSaving }: ChatMessageProps) {
   const isUser = message.role === "user"
   const isSystem = message.role === "system"
   const isAssistant = message.role === "assistant"
+  const quality = message.chapterQuality
+  const hasIncompleteReview = quality?.initialReview === "failed" || quality?.finalReview === "failed"
+  const reviewIssues = quality?.reviewIssues ?? []
+  const blockingIssueCount = reviewIssues.filter((issue) => issue.severity === "error").length
+  const nonBlockingIssueCount = reviewIssues.length - blockingIssueCount
+  const chapterTitleSourceLabel = quality?.chapterTitle
+    ? { user: "用户指定", outline: "来自章纲", existing: "沿用原章节", generated: "AI 生成", fallback: "占位回退" }[quality.chapterTitle.source]
+    : ""
   const [hovered, setHovered] = useState(false)
   const canResumeUnfinished = Boolean(
     novelMode && isLastAssistant && onContinueUnfinished && canContinueUnfinishedDeepChapter(message.content),
   )
+  // 深度改稿失败时 error message 会附上「中断前已生成的内容」（分析阶段的修改计划等），
+  // 那不是章节正文：即使超过 50 字也不能给「保存到章节库」入口，防止把计划文字写回章节。
+  const isInterruptedDeepEdit = /以上是中断前已生成的内容，供你参考/.test(message.content)
+  const canSaveChapter = !isInterruptedDeepEdit
+    && (!isFailedDeepChapterMessage(message.content)
+      || getUnfinishedDeepChapterProse(message.content).replace(/^#{1,6}[^\n]*$/gm, "").replace(/\s+/g, "").length >= 50)
   const hasFooter = Boolean(
     saveStatus
     || (isAssistant && !message.discarded)
@@ -133,17 +150,70 @@ export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode,
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   {canResumeUnfinished && (
                     <div className="basis-full rounded-md border border-amber-500/30 bg-amber-50/70 px-2.5 py-2 text-[11px] leading-5 text-amber-800 dark:bg-amber-950/20 dark:text-amber-300">
-                      这次深度生成已经完成了部分思考过程。点击“继续未完成”会基于上方已有阶段继续往后生成，通常比“重新生成”更节省 token；如果前面的思考方向本身不对，再使用“重新生成”。
+                      {getContinueUnfinishedDeepChapterNotice(message.content)}
                     </div>
                   )}
-                  {isLastAssistant && onSaveAsChapter && (
+                  {quality?.requiresManualReview && (
+                    <div className="basis-full rounded-md border border-amber-500/30 bg-amber-50/70 px-2.5 py-2 text-[11px] leading-5 text-amber-800 dark:bg-amber-950/20 dark:text-amber-300">
+                      {hasIncompleteReview
+                        ? "本章未完成 AI 审稿或终稿复核；正文可以保存，但不能视为审稿通过。"
+                        : `本章审稿存在需要人工确认的问题${quality.blockingIssueCount ? `（阻断问题 ${quality.blockingIssueCount} 个）` : ""}。`}
+                    </div>
+                  )}
+                  {quality?.chapterTitle && (
+                    <div className="basis-full text-[11px] text-muted-foreground">
+                      {quality.chapterTitle.title
+                        ? `章节名称：${quality.chapterTitle.title}（${chapterTitleSourceLabel}）`
+                        : `自动命名未完成，保留原章号（${chapterTitleSourceLabel}）`}
+                    </div>
+                  )}
+                  {reviewIssues.length > 0 && (
+                    <details className="basis-full rounded-md border border-border/70 bg-background/60 px-2.5 py-2 text-[11px] leading-5">
+                      <summary className="cursor-pointer font-medium text-foreground">
+                        查看审稿详情：{blockingIssueCount} 个阻断 / {nonBlockingIssueCount} 条非阻断建议
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        {reviewIssues.map((issue, index) => (
+                          <div key={`${issue.type}-${index}`} className="rounded border border-border/50 p-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={issue.severity === "error" ? "text-red-600" : issue.severity === "warning" ? "text-amber-600" : "text-sky-600"}>
+                                {issue.severity === "error" ? "阻断" : issue.severity === "warning" ? "警告" : "提示"}
+                              </span>
+                              <span className="text-muted-foreground">{issue.type}</span>
+                            </div>
+                            <p className="mt-1 whitespace-pre-wrap font-medium">{issue.message}</p>
+                            {issue.evidence && <p className="mt-1 whitespace-pre-wrap text-muted-foreground">正文证据：{issue.evidence}</p>}
+                            {issue.relatedMemory && <p className="mt-1 whitespace-pre-wrap text-muted-foreground">相关记忆：{issue.relatedMemory}</p>}
+                            {issue.suggestion && <p className="mt-1 whitespace-pre-wrap text-emerald-700 dark:text-emerald-300">修改建议：{issue.suggestion}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+                  {isLastAssistant && onRetryReview && quality?.requiresManualReview && (
+                    <button
+                      type="button"
+                      onClick={onRetryReview}
+                      disabled={isSaving || isReviewing}
+                      className="rounded-md border border-amber-500/40 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:bg-amber-950/20 dark:text-amber-300"
+                    >
+                      {isReviewing ? "审稿中..." : "重试审稿"}
+                    </button>
+                  )}
+                  {isLastAssistant && onSaveAsChapter && canSaveChapter && (
                     <button
                       type="button"
                       onClick={() => onSaveAsChapter(message.content)}
-                      disabled={isSaving}
+                      disabled={isSaving || isReviewing}
                       className="rounded-md border border-border bg-background px-2.5 py-1 text-[11px] text-foreground hover:bg-accent disabled:opacity-50"
                     >
-                      {isSaving ? "保存中..." : "保存到章节库"}
+                      {isSaving
+                        ? "保存中..."
+                        : hasIncompleteReview
+                          ? "已知晓未审稿，仍保存"
+                          : quality?.requiresManualReview
+                            ? "已知晓审稿风险，仍保存"
+                            : "保存到章节库"}
                     </button>
                   )}
                   {novelMode && isLastAssistant && onContinueNextChapter && (
@@ -162,7 +232,7 @@ export function ChatMessage({ message, isLastAssistant, onRegenerate, novelMode,
                       onClick={onContinueUnfinished}
                       disabled={isSaving}
                       className="rounded-md border border-amber-500/40 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:bg-amber-950/20 dark:text-amber-300 dark:hover:bg-amber-950/35"
-                      title="基于已有思考过程继续生成，减少重复消耗"
+                      title={getContinueUnfinishedDeepChapterNotice(message.content)}
                     >
                       继续未完成
                     </button>
@@ -640,10 +710,7 @@ function AgentAwareContent({ content, projectPath }: { content: string; projectP
   const [results, setResults] = useState<import("@/lib/novel/agent-tools").FileEditResult[]>([])
   const [dismissed, setDismissed] = useState(false)
 
-  const parsed = useMemo(() => {
-    const { parseAgentResponse } = require("@/lib/novel/agent-parser") as typeof import("@/lib/novel/agent-parser")
-    return parseAgentResponse(content)
-  }, [content])
+  const parsed = useMemo(() => parseAgentResponse(content), [content])
 
   // 「创作依据说明」段与正文视觉区分：正文正常渲染，说明折叠为次要参考块
   //（不入章节库，见 handleSaveAsChapter 的剥离逻辑）。

@@ -5,7 +5,7 @@ import { writeSoulDoc } from "@/lib/novel/soul-doc"
 import { createCustomCharacterAura, listCharacterAuras, type CharacterAuraInput } from "@/lib/novel/character-aura"
 import { resolveNovelModelConfig } from "@/lib/novel/model-resolver"
 import { makeSafeFileSlug } from "@/lib/wiki-filename"
-import { analyzeSingleMaterial } from "@/lib/novel/material-analyze"
+import { analyzeSingleMaterial, extractVolumeKeyFromTitle, type MaterialImportMode } from "@/lib/novel/material-analyze"
 import type { MaterialAnalysisItem } from "@/lib/novel/material-analyze"
 import type { LlmConfig, NovelConfig } from "@/stores/wiki-store"
 
@@ -18,9 +18,12 @@ export type MaterialTargetType =
   | "location"
   | "story_outline"
   | "volume_outline"
+  | "act_outline"
+  | "writing_method"
   | "project_soul"
   | "character_soul"
   | "unknown"
+  | "custom"
 
 interface MaterialClassification {
   targetType: MaterialTargetType
@@ -74,13 +77,21 @@ function heuristicClassify(fileName: string, content: string): MaterialClassific
   if (/地点设定|场景设定|地图设定|location|place setting/.test(combined)) {
     return { targetType: "location", title: getFileStem(fileName) || fileName, summary: "" }
   }
-  if (/总大纲|故事大纲|剧情总纲|story outline|overall outline/.test(combined)) {
+  if (/总大纲|故事大纲|剧情总纲|世界观总纲|世界观总述|story outline|overall outline/.test(combined)) {
     return { targetType: "story_outline", title: getFileStem(fileName) || fileName, summary: "" }
   }
-  if (/分卷|卷纲|volume outline/.test(combined)) {
+  if (/写作方法|创作方法|写作技巧|创作技巧|篇幅控制|字数控制|检查清单|自查清单|写作检查/.test(combined)) {
+    return { targetType: "writing_method", title: getFileStem(fileName) || fileName, summary: "" }
+  }
+  // 幕级大纲（2026-11-09 阶段3，先于分卷）：非 AI 模式按文件级信号分拣——幕信号取自文件名或显式词，
+  // 不看正文（整本文档正文常含「第X幕」引用，避免整本文档被整文件拖成幕）。
+  if (/幕级大纲|幕纲|act outline/.test(combined) || /第\s*[一二三四五六七八九十百千\d]+\s*幕/.test(fileName)) {
+    return { targetType: "act_outline", title: getFileStem(fileName) || fileName, summary: "" }
+  }
+  if (/分卷大纲|卷定位|分卷|卷纲|volume outline/.test(combined) || /第\s*[一二三四五六七八九十百千\d]+\s*卷/.test(fileName)) {
     return { targetType: "volume_outline", title: getFileStem(fileName) || fileName, summary: "" }
   }
-  if (/项目灵魂|写作风格|创作理念|世界观总纲|soul doc|project soul/.test(combined)) {
+  if (/项目灵魂|写作风格|创作理念|soul doc|project soul/.test(combined)) {
     return { targetType: "project_soul", title: getFileStem(fileName) || fileName, summary: "" }
   }
   if (/角色灵魂|人物灵魂|性格内核|说话风格|人物行为|aura/.test(combined)) {
@@ -104,7 +115,9 @@ function normalizeLooseTitle(title: string): string {
 
 function getChapterDedupKey(item: MaterialAnalysisItem): string {
   if (item.chapter_number != null) {
-    return `ch:${item.chapter_number}`
+    // 2026-11-09 阶段3：键带卷号——跨卷同章号（不同卷各自的第1章）不再互相吞并
+    const volumeKey = extractVolumeKeyFromTitle(item.title) ?? "-"
+    return `ch:${volumeKey}:${item.chapter_number}`
   }
   return `ch:${normalizeLooseTitle(item.title)}:${normalizePath(item.sourcePath)}`
 }
@@ -431,6 +444,7 @@ async function processSingleSourceFile(
   novelConfig: NovelConfig,
   sourcePath: string,
   useLlmClassification: boolean,
+  mode: MaterialImportMode = "auto",
 ): Promise<MaterialImportResultItem[]> {
   const normalizedPath = normalizePath(sourcePath)
   const fileName = getFileName(normalizedPath)
@@ -441,7 +455,7 @@ async function processSingleSourceFile(
   let items: MaterialAnalysisItem[]
   if (useLlmClassification) {
     // AI 分析模式：直接让错误向上冒泡，由上层 analyzeMaterials 统一收集为错误条目
-    items = await analyzeSingleMaterial(llmConfig, novelConfig, normalizedPath, content)
+    items = await analyzeSingleMaterial(llmConfig, novelConfig, normalizedPath, content, mode)
   } else {
     // 非 AI 模式：使用关键词规则快速分拣，但明确告知这是降级处理
     const classification = heuristicClassify(fileName, content)
@@ -454,6 +468,8 @@ async function processSingleSourceFile(
       location: "地点设定",
       story_outline: "总大纲",
       volume_outline: "分卷大纲",
+      act_outline: "幕级大纲",
+      writing_method: "创作方法",
       project_soul: "项目灵魂",
       character_soul: "角色灵魂",
     }
@@ -461,6 +477,7 @@ async function processSingleSourceFile(
       chapter_outline: "chapter-outline",
       story_outline: "story-outline",
       volume_outline: "volume-outline",
+      act_outline: "act-outline",
     }
     const outlineCategoryMap: Record<string, MaterialAnalysisItem["outline_category"]> = {
       character_profile: "characters",
@@ -470,7 +487,8 @@ async function processSingleSourceFile(
       location: "locations",
       chapter_outline: "chapter",
       story_outline: "story",
-      volume_outline: "story",
+      volume_outline: "volume",
+      act_outline: "act",
     }
     items = [{
       sourcePath: normalizedPath,
@@ -485,6 +503,7 @@ async function processSingleSourceFile(
       character_name: classification.characterName ?? null,
       content: content.slice(0, 12000),
       sources: [fileName],
+      custom_category: null,
       aura_style_description: null,
       aura_behavior_rules: null,
       aura_boundaries: null,
@@ -506,6 +525,7 @@ export async function importRawMaterials(
   novelConfig: NovelConfig,
   sourcePaths: string[],
   useLlmClassification = true,
+  mode: MaterialImportMode = "auto",
 ): Promise<MaterialImportResult> {
   const items: MaterialImportResultItem[] = []
   const errors: string[] = []
@@ -518,6 +538,7 @@ export async function importRawMaterials(
         novelConfig,
         sourcePath,
         useLlmClassification,
+        mode,
       )
       if (results) items.push(...results)
     } catch (error) {

@@ -1,4 +1,4 @@
-import { create } from "zustand"
+﻿import { create } from "zustand"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
 import type { LintResult } from "@/lib/lint"
@@ -310,6 +310,8 @@ export interface NovelConfig {
   materialImportLlm: NovelTaskLlmConfig
   /** 写作模式：true=深度思考（默认），false=普通模式。按项目记忆，切项目时跟随 novelConfig 自动切换。 */
   deepChapterEnabled: boolean
+  /** 两段式生成（实验，默认关）：阶段3按任务书【分段规划】拆前后两段、每段开 low 思考。断流自动续写不受此开关影响、始终启用。 */
+  deepTwoSegmentMode: boolean
 }
 
 export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
@@ -331,6 +333,7 @@ export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
   extractLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
   materialImportLlm: { ...DEFAULT_NOVEL_TASK_LLM_CONFIG },
   deepChapterEnabled: true,
+  deepTwoSegmentMode: false,
 }
 
 export interface RevisionFeedbackWindowConfig {
@@ -593,6 +596,8 @@ interface WikiState {
   reviewAbortController: AbortController | null
   theme: "light" | "dark" | "deep-blue"
   dataVersion: number
+  /** 外部流程（如深度改写写回）更新章节文件后递增，预览面板据此从磁盘重载当前章节。 */
+  chapterFileReloadTick: number
   materialImportState: MaterialImportState
 
   setProject: (project: WikiProject | null) => void
@@ -655,6 +660,7 @@ interface WikiState {
   clearTransientTaskState: () => void
   setTheme: (theme: "light" | "dark" | "deep-blue") => void
   bumpDataVersion: () => void
+  bumpChapterFileReload: () => void
   setMaterialImportState: (state: MaterialImportState) => void
 }
 
@@ -707,6 +713,7 @@ export const useWikiStore = create<WikiState>((set, get) => ({
   activePresetId: null,
 
   dataVersion: 0,
+  chapterFileReloadTick: 0,
 
   setProject: (project) => set({
     project,
@@ -866,6 +873,7 @@ export const useWikiStore = create<WikiState>((set, get) => ({
   clearTransientTaskState: () => set({ finalChapterSave: null, lintRun: null, reviewRun: null, reviewAbortController: null }),
   setTheme: (theme) => set({ theme }),
   bumpDataVersion: () => set((state) => ({ dataVersion: state.dataVersion + 1 })),
+  bumpChapterFileReload: () => set((state) => ({ chapterFileReloadTick: state.chapterFileReloadTick + 1 })),
   setMaterialImportState: (materialImportState) => {
     set((state) => {
       persistMaterialImportState(state.project?.path, materialImportState)

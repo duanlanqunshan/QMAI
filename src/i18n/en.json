@@ -1116,6 +1116,8 @@
       "contextTokenBudgetHelp": "Limits the number of context tokens injected into one novel writing or extraction call. Use 0 for no extra limit.",
       "chapterTargetChars": "Target Characters per Chapter",
       "chapterTargetCharsHint": "Controls the target character count (whitespace excluded) for one generated chapter. Chapter drafting, expansion thresholds, and the continue-next-chapter prompt all derive from this target. Default is 3000.",
+      "deepTwoSegmentMode": "Two-segment generation (experimental)",
+      "deepTwoSegmentModeHint": "When enabled, deep writing splits the chapter into two halves per the task brief's segment plan and generates each half with low reasoning for better coherence; off by default (single-pass generation with reasoning off). Regardless of this switch, broken streams are automatically continued from the breakpoint.",
       "autoIngestOnSave": "Auto-ingest memory when saving canon chapters",
       "autoIngestOnSaveHint": "When enabled, saving a canon chapter automatically extracts characters, locations, events, relationships, and canon facts into the novel memory library for later search and continuation.",
       "reviewBeforeSave": "Auto-review before save",
@@ -1512,29 +1514,30 @@
       "writingStyle": "## Writing Style",
       "searchResults": "## Related Search Results",
       "graphSearchResults": "## Graph Related Nodes",
+      "keyTerms": "## Key Terms",
       "foreshadowing": {
         "repeatedUnresolved": "These foreshadowing threads have reappeared recently without clear progression. Decide whether to continue planting, advancing, or resolving them in this chapter: {{names}}"
       },
       "mustDo": {
         "title": "## Must Do In This Chapter",
-        "previousChapterEnding": "- Prioritize carrying forward the previous chapter ending: {{value}}",
-        "foreshadowing": "- Continue or respond to the related foreshadowing: {{value}}"
+        "previousChapterEnding": "- Prioritize carrying forward the previous chapter ending (excerpt): {{value}}",
+        "foreshadowing": "- Continue or respond to the related foreshadowing (excerpt): {{value}}"
       },
       "mustAvoid": {
         "title": "## Must Avoid In This Chapter",
-        "canonRules": "- Do not violate established canon: {{value}}",
-        "timeline": "- Do not break the current timeline: {{value}}",
-        "characterStates": "- Do not miswrite the current character states: {{value}}",
-        "characterBios": "- Do not violate the hard attributes locked in character bios: {{value}}"
+        "canonRules": "- Do not violate established canon (key excerpt; full text in the Do Not Violate section): {{value}}",
+        "timeline": "- Do not break the current timeline (key excerpt; full text in the Timeline section): {{value}}",
+        "characterStates": "- Do not miswrite the current character states (key excerpt; full text in the Character States section): {{value}}",
+        "characterBios": "- Do not violate the hard attributes locked in character bios (key excerpt; full text in the Character Bios section): {{value}}"
       },
       "nextChapterAdvice": {
         "title": "## Next Chapter Progress Advice",
-        "previousChapterEnding": "- Continue the suspense or action raised by the previous chapter ending first: {{value}}",
-        "chapterGoal": "- Keep this chapter's core progression centered on: {{value}}",
-        "foreshadowing": "- Use the recent foreshadowing to decide whether to continue planting, advancing, or resolving it: {{value}}",
-        "timeline": "- Keep the timeline continuous: {{value}}",
-        "searchResults": "- Use relevant memory hits to enrich scene details: {{value}}",
-        "recentSummaries": "- Make sure to connect with the recent plot: {{value}}"
+        "previousChapterEnding": "- Continue the suspense or action raised by the previous chapter ending first (excerpt): {{value}}",
+        "chapterGoal": "- Keep this chapter's core progression centered on (excerpt): {{value}}",
+        "foreshadowing": "- Use the recent foreshadowing to decide whether to continue planting, advancing, or resolving it (excerpt): {{value}}",
+        "timeline": "- Keep the timeline continuous (key excerpt): {{value}}",
+        "searchResults": "- Use relevant memory hits to enrich scene details (excerpt): {{value}}",
+        "recentSummaries": "- Make sure to connect with the recent plot (excerpt): {{value}}"
       }
     },
     "revisionFeedback": {

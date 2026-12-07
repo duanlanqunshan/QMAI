@@ -6,6 +6,18 @@ import {
 } from "@/lib/azure-openai"
 import { normalizeEndpoint } from "@/lib/endpoint-normalizer"
 
+/** 按实际端点区分能力，不能把所有带 glm 字样的模型当成同一种协议。
+ *  仅用于 NIM 端点的请求体协议适配（reasoning_effort 档位），与输出额度无关。 */
+function isAlwaysThinkingNimGlm(config: Pick<LlmConfig, "provider" | "model" | "customEndpoint" | "apiMode">): boolean {
+  if (config.provider !== "custom" || (config.apiMode && config.apiMode !== "chat_completions")) return false
+  if (!/(?:^|\/)glm-5\.3-flash$/i.test(config.model.trim())) return false
+  try {
+    return new URL(config.customEndpoint).hostname.toLowerCase() === "integrate.api.nvidia.com"
+  } catch {
+    return false
+  }
+}
+
 /**
  * One piece of a multimodal message body. Text + image is the only
  * shape we use today; the discriminated union makes it cheap to
@@ -442,6 +454,19 @@ function buildOpenAiCompatibleBody(
   adaptKimiBody(config, body)
   adaptNvidiaNimBody(config, body)
 
+  if (isAlwaysThinkingNimGlm(config)) {
+    // 该 NIM 模型始终思考，原生档位是 low/high/max；不能发送伪关闭参数。
+    // auto 保留服务端默认；旧调用方的 off 只能降至仍有思考的 low。
+    if (reasoning.mode !== "auto") {
+      body.reasoning_effort = reasoning.mode === "low" || reasoning.mode === "off"
+        ? "low"
+        : reasoning.mode === "medium" || reasoning.mode === "high"
+          ? "high"
+          : "max"
+    }
+    return body
+  }
+
   if (isZhipuGlmModel(config)) {
     // GLM（智谱/z.ai）思考控制：GLM-4.5+ 等思考型模型默认开启思考，且思考 token 计入
     // max_tokens 输出预算——深度写作以 effort=high 请求时，思考可耗尽全部 1.6万 token，
@@ -580,8 +605,11 @@ function buildAnthropicBodyWithReasoning(
           ? 4096
         : 8192
   const budgetTokens = Math.max(1024, budget)
-  if ((body.max_tokens as number) <= budgetTokens) {
-    body.max_tokens = budgetTokens + 1
+  if (overrides?.max_tokens === undefined) {
+    // 默认 4096 是可见结果的空间，不能被思考预算挤成只剩 1 个 token。
+    body.max_tokens = budgetTokens + (body.max_tokens as number)
+  } else if ((body.max_tokens as number) <= budgetTokens) {
+    body.max_tokens = budgetTokens + 4096
   }
   body.thinking = { type: "enabled", budget_tokens: budgetTokens }
   delete body.temperature

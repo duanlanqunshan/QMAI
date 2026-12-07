@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
+import { extractChapterRewriteContent } from "@/lib/chat-copy-content"
 import {
+  buildChapterWriteSuccessMessage,
   buildEditSearchQuery,
   extractEditSearchKeywords,
   isChatEditRequest,
@@ -7,6 +9,64 @@ import {
   resolveChatEditTarget,
   validateStructuredChapterEditResult,
 } from "./chat-edit-mode"
+
+describe("buildChapterWriteSuccessMessage", () => {
+  const modified = "---\nchapter_number: 2\nstatus: final\n---\n\n# 第2章 查车\n\n修改后的正文第一段。\n\n修改后的正文第二段。"
+
+  it("single 模式保留完整正文，供对话框回看与再次保存", () => {
+    const message = buildChapterWriteSuccessMessage({
+      mode: "single",
+      chapterNumbers: [2],
+      writes: [{ chapterNumber: 2, modifiedContent: modified }],
+    })
+
+    expect(message).toContain("已完成第2章修改，并已自动备份原内容。")
+    expect(message).toContain("以下是修改后的完整正文")
+    expect(message).toContain("修改后的正文第一段")
+    // frontmatter 不进对话框正文
+    expect(message).not.toContain("chapter_number: 2")
+  })
+
+  it("再次保存链路：从成功消息能截出纯正文（状态文字不进章节文件）", () => {
+    const message = buildChapterWriteSuccessMessage({
+      mode: "single",
+      chapterNumbers: [2],
+      writes: [{ chapterNumber: 2, modifiedContent: modified }],
+    })
+
+    const prose = extractChapterRewriteContent(message)
+    expect(prose).not.toBeNull()
+    expect(prose).toContain("# 第2章 查车")
+    expect(prose).toContain("修改后的正文第二段")
+    expect(prose).not.toContain("已完成第2章修改")
+    expect(prose).not.toContain("chapter_number: 2")
+  })
+
+  it("无标题的修改稿补 `# 第N章`，保证再次保存可截取", () => {
+    const message = buildChapterWriteSuccessMessage({
+      mode: "single",
+      chapterNumbers: [3],
+      writes: [{ chapterNumber: 3, modifiedContent: "只有正文没有标题。" }],
+    })
+
+    expect(message).toContain("# 第3章")
+    expect(extractChapterRewriteContent(message)).toContain("只有正文没有标题。")
+  })
+
+  it("batch 模式保持只报状态（多章正文混一条消息会被按标题截取误伤）", () => {
+    const message = buildChapterWriteSuccessMessage({
+      mode: "batch",
+      chapterNumbers: [1, 2],
+      writes: [
+        { chapterNumber: 1, modifiedContent: "# 第1章\n\n一章正文" },
+        { chapterNumber: 2, modifiedContent: "# 第2章\n\n二章正文" },
+      ],
+    })
+
+    expect(message).toContain("已完成 2 个章节的批量修改")
+    expect(message).not.toContain("一章正文")
+  })
+})
 
 describe("isChatEditRequest", () => {
   it("detects edit requests and ignores normal chat", () => {
@@ -30,6 +90,52 @@ describe("resolveChatEditTarget", () => {
         mode: "single",
       },
     })
+  })
+
+  it("请求里只提到第1章作依据、目标是选中章时不该误锁到第1章", () => {
+    const result = resolveChatEditTarget({
+      userRequest: "按建议修改：开篇阿苇质问段改为八具口径，第1章（final）不动仅作依据",
+      selectedChapterNumber: 2,
+    })
+
+    // 「第1章不动/仅作依据」是引用，不该被当成修改目标；目标应为选中的第2章
+    expect(result.ok && result.target.chapterNumbers).toEqual([2])
+  })
+
+  it("修改第2章且第1章仅作不动依据时锁定第2章", () => {
+    const result = resolveChatEditTarget({
+      userRequest: "仅修改第2章，第1章（final）不动、仅作口径与性别依据",
+      selectedChapterNumber: 2,
+    })
+
+    expect(result).toEqual({
+      ok: true,
+      target: { chapterNumbers: [2], mode: "single" },
+    })
+  })
+
+  it("「以第1章为依据改第2章」锁定第2章，不锁被引用的第1章", () => {
+    const result = resolveChatEditTarget({
+      userRequest: "以第1章为依据，改第2章的性别指代",
+      selectedChapterNumber: 2,
+    })
+    expect(result.ok && result.target.chapterNumbers).toEqual([2])
+  })
+
+  it("中文「第一章需要修改」锁定第1章，不回退到选中章", () => {
+    const result = resolveChatEditTarget({
+      userRequest: "第一章需要修改几处对白",
+      selectedChapterNumber: 20,
+    })
+    expect(result.ok && result.target.chapterNumbers).toEqual([1])
+  })
+
+  it("「第1章不动但第2章要改」锁定第2章", () => {
+    const result = resolveChatEditTarget({
+      userRequest: "第1章不动，第2章要改开篇口径",
+      selectedChapterNumber: 2,
+    })
+    expect(result.ok && result.target.chapterNumbers).toEqual([2])
   })
 
   it("resolves chapter 1 when the user explicitly asks to modify chapter 1", () => {
